@@ -26,24 +26,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  plan:
     if: ${{ !inputs.check_oidc }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     outputs:
-      version: ${{ steps.identity.outputs.version }}
+      variants: ${{ steps.matrix.outputs.variants }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tooling
           persist-credentials: false
-      - name: Validate release tag
-        id: identity
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
@@ -54,18 +49,16 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Test release tooling
-        run: python3 tooling/scripts/test_npm_release.py
-      - name: Install pinned BB build tool
-        run: npm install --prefix bb-tool bb-app@0.48.1 --no-audit --no-fund
-      - name: Test BB compatibility policy
-        run: BB_NPM_PACKAGE="$PWD/bb-tool/node_modules/npm/package.json" node --test tooling/scripts/test-bb-compatibility.mjs
+        run: |
+          python3 tooling/scripts/test_npm_release.py
+          BB_NPM_PACKAGE="$(npm root -g)/npm/package.json" node --test tooling/scripts/test-bb-compatibility.mjs
       - name: Check supported BB and SDK engine ranges
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           node tooling/scripts/check-bb-compatibility.mjs \
             --package plugin/package.json --policy tooling/bb-compatibility.json \
-            --npm-package bb-tool/node_modules/npm/package.json --output bb-compatibility-report.json
+            --npm-package "$(npm root -g)/npm/package.json" --output bb-compatibility-report.json
       - name: Preserve BB compatibility report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -74,18 +67,67 @@ jobs:
           path: bb-compatibility-report.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Assign stable npm versions to release targets
+        id: matrix
+        run: |
+          variants=$(python3 tooling/scripts/npm_release.py plan --root plugin --tag "$RELEASE_TAG" --report bb-compatibility-report.json)
+          echo "variants=$variants" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.variants) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      TARGET: ${{ toJSON(matrix) }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          path: plugin
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install exact BB builder
+        env:
+          BB_VERSION: ${{ matrix.bb }}
+        run: npm install --prefix bb-tool "bb-app@$BB_VERSION" --no-audit --no-fund
+      - name: Prepare target manifest
+        run: python3 tooling/scripts/npm_release.py prepare --root plugin --tag "$RELEASE_TAG" --target "$TARGET"
+      - name: Resolve the exact SDK pin in the build copy of the lockfile
+        if: matrix.matrix
+        working-directory: plugin
+        run: npm install --package-lock-only --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
       - name: Install locked plugin dependencies without lifecycle scripts
         working-directory: plugin
         run: npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
-      - name: Prepare publishable manifest
-        run: python3 tooling/scripts/npm_release.py prepare --root plugin --tag "$RELEASE_TAG"
       - name: Build BB backend, frontend and host bundles
         run: bb-tool/node_modules/.bin/bb plugin build plugin
-      - name: Pack the built plugin
+      - name: Pack and stage the built plugin
         working-directory: plugin
         run: |
           mkdir -p ../artifacts
           npm pack --ignore-scripts --pack-destination ../artifacts
+      - name: Smoke-test native npm install, update and restart without rebuilding
+        if: matrix.matrix
+        shell: bash
+        env:
+          VARIANTS: ${{ needs.plan.outputs.variants }}
+        run: |
+          python3 tooling/scripts/test_npm_install.py \
+            --tool bb-tool/node_modules/bb-app --tarball "artifacts/bb-plugin-svaib-workplace-$VERSION.tgz" \
+            --plan "$VARIANTS" --version "$VERSION" --npm-cache "$(npm config get cache)" | tee artifacts/smoke.json
       - name: Use the Node 22 runtime compatible with older Macs
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -98,28 +140,33 @@ jobs:
           chmod +x no-git/git
           export PATH="$PWD/no-git:$PATH"
           npm install --prefix consumer --ignore-scripts --omit=optional --no-audit --no-fund ./artifacts/*.tgz
-          python3 tooling/scripts/npm_release.py verify --root consumer/node_modules/bb-plugin-svaib-workplace --tag "$RELEASE_TAG"
+          python3 tooling/scripts/npm_release.py verify --root consumer/node_modules/bb-plugin-svaib-workplace --tag "$RELEASE_TAG" --target "$TARGET"
           node --input-type=module -e 'const m = await import(process.argv[1]); if (typeof m.default !== "function") throw new Error("Missing BB plugin factory")' "file://$PWD/consumer/node_modules/bb-plugin-svaib-workplace/dist/server.js"
           node --check consumer/node_modules/bb-plugin-svaib-workplace/dist/host.js
-          python3 tooling/scripts/npm_release.py receipt --tarball "artifacts/bb-plugin-svaib-workplace-${RELEASE_TAG#v}.tgz" --output artifacts/receipt.json
+          python3 tooling/scripts/npm_release.py receipt --tarball "artifacts/bb-plugin-svaib-workplace-$VERSION.tgz" --output artifacts/receipt.json
           cp plugin/npm-release.json artifacts/source.json
-          cp tooling/scripts/npm_release.py artifacts/npm_release.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: npm-package
+          name: npm-${{ matrix.version }}
           path: artifacts/
           if-no-files-found: error
           retention-days: 30
 
   publish:
     if: github.event_name == 'push' || inputs.publish
-    needs: build
+    needs: [plan, build]
+    concurrency:
+      group: svaib-npm-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
@@ -129,21 +176,13 @@ jobs:
         run: npm install --global npm@12.2.0 --no-audit --no-fund
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: npm-package
+          pattern: npm-*
           path: artifacts
-      - name: Publish the exact verified tarball
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, pathlib
-          root = pathlib.Path('artifacts')
-          receipt = json.loads((root / 'receipt.json').read_text())
-          assert hashlib.sha256((root / receipt['filename']).read_bytes()).hexdigest() == receipt['sha256']
-          PY
-          npm publish ./artifacts/*.tgz --access public
-      - name: Confirm registry publication
+      - name: Publish exact verified archives and confirm registry in parallel
         env:
-          VERSION: ${{ needs.build.outputs.version }}
-        run: python3 artifacts/npm_release.py wait-registry --tag "v$VERSION" --tarball "artifacts/bb-plugin-svaib-workplace-$VERSION.tgz" --timeout 900
+          VARIANTS: ${{ needs.plan.outputs.variants }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: python3 scripts/npm_release.py publish-set --root artifacts --plan "$VARIANTS" --source-repo . --tag "$RELEASE_TAG"
 
   check-oidc:
     if: inputs.check_oidc

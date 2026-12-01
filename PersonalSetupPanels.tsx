@@ -1,5 +1,6 @@
 import { RuntimePreparation } from './RuntimePreparation';
 import { KimiSetup } from './KimiSetup';
+import { PiOpenRouterSetup } from './PiOpenRouterSetup';
 import { useUserPreferences } from './UserPreferences';
 
 export function PersonalRuntimePreparation({ settings = false, accountId }: { settings?: boolean; accountId?: string | null }) {
@@ -21,4 +22,7 @@ export function PersonalKimiSetup({ settings = false, accountId }: { settings?: 
       if (!owner || !personal || !own || !personal.verified) throw new Error('Личные настройки пока недоступны. Повтори обновление.');
       await personal.update({ panels: { kimi: visible } }, owner);
     } : undefined} />;
+}
+export function PersonalModelSetup(props: { settings?: boolean; accountId?: string | null }) {
+  return <><PersonalKimiSetup {...props} /><PiOpenRouterSetup /></>;
 }

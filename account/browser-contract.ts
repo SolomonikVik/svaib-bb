@@ -2,6 +2,7 @@ import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { kimiHostMethods } from '../kimi-contract';
 import { kimiPiHostMethods } from '../kimi-pi-contract';
+import { piOpenRouterHostMethods } from '../pi-openrouter-contract';
 import { runtimeViewSchema, runtimeContextSchema } from '../runtime-contract';
 
 const hookInput = z.object({ executable: z.string().min(1), cwd: z.string().min(1) }).strict();
@@ -21,6 +22,9 @@ export const browserContract = defineRpcContract({
   runtimeCancel: { input: z.null(), output: runtimeViewSchema },
   ...kimiHostMethods,
   ...kimiPiHostMethods,
+  ...piOpenRouterHostMethods,
+  // The receipt only skips work. Only the host can identify the profile and approve a hook.
+  checkInstalledCodexHooks: { input: z.string().regex(/^[0-9a-f]{64}$/).nullable(), output: z.object({ root: z.string().min(1), stamp: z.string().regex(/^[0-9a-f]{64}$/) }).strict().nullable() },
   automaticHooks: { input: hookInput, output: hookReview.extend({ changed: z.boolean() }).strict() },
   openLogin: {
     input: z.object({ url: z.string().url().refine(value => {

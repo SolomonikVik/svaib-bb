@@ -3,6 +3,8 @@
 .svb-compact-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 22px; }
 .svb-compact-heading .svb-kicker { font-size: 9px; letter-spacing: 1.2px; margin-bottom: 5px; }
 .svb-compact-heading h1 { font-size: 25px; line-height: 1.3; letter-spacing: -.7px; font-weight: 650; }
+.svb-overview-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; min-width: 0; }
+.svb-overview-header-actions > .svb-text-button { min-height: 28px; }
 .svb-snapshot { color: var(--svb-muted); font-size: 10px; }
 .svb-summary { display: grid; grid-template-columns: 1.16fr 1fr; gap: 28px; padding: 20px 22px; border: 1px solid var(--svb-line); border-radius: 13px; background: var(--svb-card); margin-bottom: 27px; }
 .svb-mini-label { display: block; color: var(--svb-muted); font-size: 10px; letter-spacing: .2px; font-weight: 550; margin-bottom: 8px; }

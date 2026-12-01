@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "version": "5.0.0",
-  "canonSnapshot": "577e5d49ddf9",
+  "canonSnapshot": "e0d64d8ff4bf",
   "templates": [
     {
       "path": "templates/_встречи/README.md",
@@ -45,15 +45,15 @@
     },
     {
       "path": "templates/aspects/00_стратегия/видение.md",
-      "sha256": "bdb7a2bb902ebf7d9ae6024a21d067406d5cc803af424ec781fcf6975b562486"
+      "sha256": "6d1fe66ebd6bfc26786bd398483eb84f9efcac2e3cee1df17896e4b873b59b05"
     },
     {
       "path": "templates/aspects/00_стратегия/стратегия.md",
-      "sha256": "3b706128a12ea6b5ce1c54fcda55fff735606509210f661331ee0089571b7335"
+      "sha256": "551351a639daf56da99efb7427d73e61fa0c0370bc1760ad00802868538f5a47"
     },
     {
       "path": "templates/aspects/00_стратегия/цели.md",
-      "sha256": "a0c15223c8754b49b0d706e2b93b8c8c83004cbc1c57196af4837c2bbcb96d95"
+      "sha256": "9ee7949d16bae8ff6531c8417bb5e4824dca31d994fd5aac5633843f401355ab"
     },
     {
       "path": "templates/aspects/00_финансы/README.md",
@@ -125,7 +125,7 @@
     },
     {
       "path": "templates/README.md",
-      "sha256": "30a3d026246bdcf12a226c60e29c3463c506c26830463f5fd7285e27b8395226"
+      "sha256": "5aa41352d2c516445ff017025c8d31f767a707e3e85bf243bb20a2bee2025c94"
     },
     {
       "path": "templates/root/_архив/README.md",
@@ -169,11 +169,11 @@
     },
     {
       "path": "templates/root/00_компания/00_стратегия/видение.md",
-      "sha256": "de7f4f66f5915454844dd81f1eb5d38bd814b82a5a20a20e8cbf27cb666a4c30"
+      "sha256": "56c158402501a0bd63426a9dc152187ed804a37c74b1e915a3c4792036856f62"
     },
     {
       "path": "templates/root/00_компания/00_стратегия/цели.md",
-      "sha256": "63e4aeb56777d2b761078e80c7ddb15b2905bfb91c468d3411645a9c63b109c6"
+      "sha256": "f8f50fc2a6ca63a81d3c76c7232353307a653a3109c1ecce4980ea183f3e2150"
     },
     {
       "path": "templates/root/00_компания/README.md",

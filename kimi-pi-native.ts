@@ -26,7 +26,7 @@ export type NativePiOptions = {
   beforeWrite?: (step: 'models' | 'auth' | 'owner') => void | Promise<void>;
 };
 
-function profileDir(options: NativePiOptions) {
+export function nativePiDirectory(options: Pick<NativePiOptions, 'agentDir' | 'env'> = {}) {
   const env = options.env ?? process.env;
   const value = options.agentDir ?? env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
   const expanded = value === '~' ? homedir() : value.startsWith('~/') || value.startsWith('~\\') ? join(homedir(), value.slice(2)) : value;
@@ -80,13 +80,13 @@ async function atomicJson(path: string, value: unknown) {
     await rename(temporary, path);
   } finally { await rm(temporary, { force: true }); }
 }
-async function discover(directory: string, signal: AbortSignal): Promise<NativePiRegistration | null> {
+export async function discoverNativePi(directory: string, signal: AbortSignal): Promise<NativePiRegistration | null> {
   signal.throwIfAborted();
   await toolchain.refresh();
   const command = toolchain.resolve('pi');
   return command && isAbsolute(command) ? { command, args: [], agentDir: directory } : null;
 }
-async function version(registration: NativePiRegistration, signal: AbortSignal): Promise<string> {
+export async function probeNativePiVersion(registration: NativePiRegistration, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolveResult, reject) => {
     const child = spawnPortable({ command: registration.command, args: [...registration.args, '--version'],
@@ -170,12 +170,12 @@ export async function inspectNativeKimiPi(ownerRoot: string, signal: AbortSignal
   signal.throwIfAborted();
   let registration: NativePiRegistration | null = null;
   try {
-    const directory = profileDir(options);
-    registration = await (options.resolveRegistration ?? discover)(directory, signal);
+    const directory = nativePiDirectory(options);
+    registration = await (options.resolveRegistration ?? discoverNativePi)(directory, signal);
     const current = await state(ownerRoot, directory, options.env ?? process.env);
     if (!registration) return { installed: false, registration: null, profile: 'absent', hasCredential: current.hasCredential, canReplaceKey: false };
     if (!isAbsolute(registration.command) || registration.agentDir !== directory || !registration.args.every(arg => typeof arg === 'string')) throw problem('PI_NATIVE_PROFILE_BLOCKED');
-    const cliVersion = await (options.probeVersion ?? version)(registration, signal);
+    const cliVersion = await (options.probeVersion ?? probeNativePiVersion)(registration, signal);
     if (!supportedVersion(cliVersion)) throw problem('PI_NATIVE_VERSION_UNSUPPORTED');
     return { installed: true, registration, profile: current.hasCredential ? 'ready' : 'absent',
       hasCredential: current.hasCredential, canReplaceKey: current.owned && !current.externalKey, ...(current.needsRepair ? { needsRepair: true } : {}) };

@@ -20,10 +20,11 @@ import { PersonalOverview, PersonalSectionPage, PersonalActionsPage, PersonalDoc
 import type { PersonalLibraryState } from "./PersonalViews";
 import { AccountPage, AccountRouter } from "./account/app";
 import { ViewPanel } from "./ViewPanel";
-import { PersonalRuntimePreparation, PersonalKimiSetup } from './PersonalSetupPanels';
+import { PersonalRuntimePreparation, PersonalModelSetup } from './PersonalSetupPanels';
 import { UserPreferencesProvider, useUserPreferences } from './UserPreferences';
 import { defaultUserPreferences, orderWorkspaces, startupRoute } from './user-preferences-contract';
-import { ViewLauncher, useViewLauncher } from "./ViewLauncher";
+import { useViewPresentation } from "./ViewLauncher";
+import { WorkspaceTasksView, workspaceViewTab } from './WorkspaceTasksView';
 import { lastCompanyWorkspace, rememberCompanyWorkspace } from './company-navigation';
 import { clearCabinetSnapshots } from './account/cabinet-cache';
 import { clearCompanyDirectories } from './CompanyList';
@@ -246,7 +247,7 @@ function WorkplaceRouterContent({ subPath = '' }: PluginNavPanelProps) {
     </div></nav>
     {!cabinet && personal?.error && <p className="svb-feedback" role="status">Личные настройки: {personal.error}</p>}
     {waitingPreferences ? <p className="svb-feedback" role="status">Загружаю рабочее место…</p> : preferencesMismatch ? <Feedback error="Аккаунт изменился. Обнови рабочее место." retry={() => { refresh(); void personal?.refresh(); }} /> : cabinet ? <AccountRouter subPath={route.slice('settings/account'.length).replace(/^\//, '')} production workspaces={data?.workspaces}
-      preparationPanels={<><PersonalRuntimePreparation accountId={data?.accountId} /><PersonalKimiSetup accountId={data?.accountId} /></>} /> : <WorkplacePage key={data?.accountId ?? "local"} subPath={route} overview={overview} />}
+      preparationPanels={<><PersonalRuntimePreparation accountId={data?.accountId} /><PersonalModelSetup accountId={data?.accountId} /></>} /> : <WorkplacePage key={data?.accountId ?? "local"} subPath={route} overview={overview} />}
   </div>;
 }
 function WorkplacePage({ subPath = "", overview }: Partial<PluginNavPanelProps> & { overview: ReturnType<typeof useOverview> }) {
@@ -276,7 +277,7 @@ function WorkplacePage({ subPath = "", overview }: Partial<PluginNavPanelProps> 
     onSource: (sourceId: string) => go({ kind: "source", sourceId, returnTo: place }),
     onAction: (action: Action, context?: ActionContext) => go({ kind: "action", action, context, returnTo: place }),
   } : null;
-  if (data && !error && (!workspace || data.workspaces.length === 0)) return <AccountPage production workspaces={data.workspaces} preparationPanels={<><PersonalRuntimePreparation accountId={data.accountId ?? null} /><PersonalKimiSetup accountId={data.accountId ?? null} /></>} />;
+  if (data && !error && (!workspace || data.workspaces.length === 0)) return <AccountPage production workspaces={data.workspaces} preparationPanels={<><PersonalRuntimePreparation accountId={data.accountId ?? null} /><PersonalModelSetup accountId={data.accountId ?? null} /></>} />;
   return <div className={`svb svb-workplace${view.kind === "thread" ? " svb-workplace-chat" : ""}`}>
     {view.kind === "thread" && workspace ? <div className="svb-conversation"><div className="svb-conversation-heading"><button className="svb-back" onClick={() => { refresh(); go(view.returnTo); }}><Glyph name="ArrowLeft" />{view.metricsRefresh ? "К графикам" : placeLabel(view.returnTo, workspace)}</button><span>{view.title}</span><button className="svb-text-button" onClick={() => navigate.toThread(view.threadId)}>Открыть разговор<Glyph name="ArrowUpRight" /></button></div><ThreadChat threadId={view.threadId} variant="full" layout="contained" permissionPolicy="inherit" className="svb-thread-chat" /></div> : <div className="svb-scroll" ref={scroll}><div className="svb-page">
       {data && error && <Feedback error={error} retry={refresh} />}
@@ -318,10 +319,10 @@ export default definePluginApp(app => {
   app.experimental_icons.register({ name: "svaib-workplace/compass", component: ({className}) => <Glyph name="Compass" className={className} /> });
   app.slots.navPanel({ id: "workplace", path: "workplace", title: "svaib", icon: "svaib-workplace/brand", component: WorkplaceRouter });
   app.slots.settingsSection({ id: 'runtime-preparation', title: 'Подготовка компьютера', component: () => <UserPreferencesProvider><PersonalRuntimePreparation settings /></UserPreferencesProvider> });
-  app.slots.settingsSection({ id: 'kimi-setup', title: 'Kimi: Claude Code или Pi', component: () => <UserPreferencesProvider><PersonalKimiSetup settings /></UserPreferencesProvider> });
+  app.slots.settingsSection({ id: 'kimi-setup', title: 'Доступ к моделям', component: () => <UserPreferencesProvider><PersonalModelSetup settings /></UserPreferencesProvider> });
   app.slots.experimental_tab({ ...contextTab, title: "Контекст", icon: "svaib-workplace/compass", component: FixedContextPanel, layout: "flush" });
   app.slots.homepageSection({ id: "workplace-home", title: "svaib · рабочее место", component: HomeSection });
   app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: "svaib-context", title: "Контекст svaib", icon: "svaib-workplace/compass", component: () => <ContextPanel />, layout: "flush" });
-  app.slots.experimental_tab({ context: { kind: 'thread' }, availability: 'action', id: 'svaib-view', title: 'View', icon: 'PanelsTopLeft', component: ({ threadId }) => <UserPreferencesProvider><ViewPanel threadId={threadId} /></UserPreferencesProvider>, layout: 'flush' });
-  app.slots.experimental_threadContextSegment({ id: 'svaib-view-launcher', title: 'Конструктор', group: 'svaib', summary: ViewLauncher, useVisible: useViewLauncher });
+  app.slots.experimental_tab({ context: { kind: 'thread' }, availability: 'action', id: 'svaib-view', title: 'View', icon: 'PanelsTopLeft', component: ({ threadId }) => <UserPreferencesProvider><ViewPanel threadId={threadId} /></UserPreferencesProvider>, useVisible: useViewPresentation, layout: 'flush' });
+  app.slots.experimental_tab({ ...workspaceViewTab, title: 'View', icon: 'PanelsTopLeft', component: WorkspaceTasksView, layout: 'flush' });
 });

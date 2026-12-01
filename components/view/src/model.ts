@@ -1,5 +1,6 @@
 import { z } from 'zod/v4';
 import { metricsDashboardSchema } from './metrics-model';
+import { currentTasksSchema, tasksIntegrity } from './current-tasks';
 import { scaffoldConfigSchema, scaffoldConfirmationSchema, scaffoldCatalog, type ScaffoldConfirmation } from './scaffold';
 
 export const idSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
@@ -12,6 +13,7 @@ export const blockSchema = z.discriminatedUnion('type', [
   z.object({ id: idSchema, type: z.literal('note'), version: z.literal(1), title: text, text }).strict(),
   z.object({ id: idSchema, type: z.literal('tasks'), version: z.literal(1), title: text,
     items: z.array(task).max(200) }).strict(),
+  z.object({ id: idSchema, type: z.literal('current-tasks'), version: z.literal(1), title: text, data: currentTasksSchema }).strict(),
   z.object({ id: idSchema, type: z.literal('scaffold'), version: z.literal(1), title: text, config: scaffoldConfigSchema }).strict(),
   z.object({ id: idSchema, type: z.literal('metrics'), version: z.literal(1), title: text, data: metricsDashboardSchema }).strict(),
   z.object({ id: idSchema, type: z.literal('chart'), version: z.literal(1), title: text,
@@ -32,6 +34,10 @@ export const documentSchema = z.object({
   if (document.blocks.some(block => block.type === 'scaffold' && block.config.schemaVersion === 2 && block.config.overview) &&
       (document.blocks.length !== 1 || document.blocks[0].type !== 'scaffold')) {
     ctx.addIssue({ code: 'custom', message: 'Обзор должен быть единственным компонентом представления.' });
+  }
+  const current = document.blocks.find(block => block.type === 'current-tasks');
+  if (current && (document.blocks.length !== 1 || !tasksIntegrity(current.data))) {
+    ctx.addIssue({ code: 'custom', message: 'Некорректный самостоятельный снимок текущих задач.' });
   }
 });
 export type ViewDocument = z.infer<typeof documentSchema>;
@@ -58,9 +64,11 @@ export const metricsReserveSchema = z.object({ id: idSchema, requestId: requestI
 export const metricsRefreshSchema = z.object({ id: idSchema, requestId: requestIdSchema, action: z.enum(['request', 'claim', 'complete', 'fail']),
   leaseId: z.string().max(200).optional(), expectedRevision: z.number().int().positive().optional(), document: documentSchema.optional(), error: z.string().min(1).max(500).optional() }).strict();
 export type View = { id: string; revision: number; document: ViewDocument; canEdit?: boolean;
+  taskShared?: true;
   updatedAt: string; submission: { selectedIds: string[]; revision: number; at: string } | null; scaffoldConfirmation?: ScaffoldConfirmation | null;
   publication?: z.infer<typeof publicationSchema> | null; publicationReady?: boolean; refresh?: z.infer<typeof refreshSchema> | null };
 export const viewSchema = z.object({ id: idSchema, revision: z.number().int().positive(), document: documentSchema, canEdit: z.boolean().default(false),
+  taskShared: z.literal(true).optional(),
   updatedAt: z.iso.datetime(), submission: z.object({ selectedIds: z.array(idSchema), revision: z.number().int().positive(), at: z.iso.datetime() }).nullable(), scaffoldConfirmation: scaffoldConfirmationSchema.nullable().optional(),
   publication: publicationSchema.nullable().optional(), publicationReady: z.boolean().optional(), refresh: refreshSchema.nullable().optional() }).strict();
 export const eventReceiptSchema = z.object({ seq: z.number().int().positive(), type: z.enum(['created', 'updated', 'submitted', 'scaffold-confirmed', 'cleared']),
@@ -79,9 +87,11 @@ export const catalog = {
   metricsDashboardVersion: 1,
   overviewVersion: 1,
   overviewRefreshVersion: 1,
+  currentTasksVersion: 1,
   components: [
     { type: 'note', version: 1, description: 'Текстовое пояснение' },
     { type: 'tasks', version: 1, description: 'Задачи, локальный фильтр и выбор для передачи агенту' },
+    { type: 'current-tasks', version: 1, description: 'Личный снимок задач из _делаем.md: дерево объектов/проектов, плоский список, ответственные и дубли. Сначала проверь доступные источники, охват и дату; для «мои» выставь initialOwnerId=meId. Один компонент в документе.' },
     { type: 'metrics', version: 1, description: 'Панель показателей: месяцы/годы, факт/план, несколько серий, оперативный срез, статусы и источники; metricsDashboardVersion=1' },
     { type: 'chart', version: 1, description: 'График факт/план; пропуск не подменяется нулём; таблица значений' },
     { type: 'scaffold', version: 1, description: 'Конструктор каркаса, семантический JSON и подтверждение конкретной ревизии структуры' },

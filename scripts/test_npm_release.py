@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("methods/", package["files"])
         self.assertNotIn("scripts/prepare_methods.py", package["files"])
         self.assertIn("scripts/kimi-diagnostic-fields.mjs", package["files"])
+        self.assertNotIn("codex-provider-prestart.patch", package["files"])
         self.assertIn("scripts/kimi-diagnostic-fields.d.mts", package["files"])
         self.assertEqual(package["bundleDependencies"], [release.LOCAL_DEPENDENCY])
         self.assertEqual(package["publishConfig"]["registry"], "https://registry.npmjs.org/")
@@ -63,6 +65,126 @@ class ReleaseTests(unittest.TestCase):
                         {**meta, "builtWith": {**meta["builtWith"], "pluginSdkVersion": "0.6.132"}}):
             with self.subTest(meta=changed), self.assertRaises(ValueError):
                 release.verify_build_sdk(changed, "server")
+
+    def test_matrix_uses_the_exact_targets_and_reserves_patch_numbers(self):
+        targets = [{"bb": "0.50.1", "sdk": "0.6.157"}, {"bb": "0.48.1", "sdk": "0.6.104"},
+                   {"bb": "0.49.0", "sdk": "0.6.132"}]
+        report = {"status": "pass", "pluginVersion": "0.5.5", "targets": targets}
+        plan = release.release_plan("v0.5.5", self.package, report, True)
+        self.assertEqual([(x["bb"], x["sdk"], x["version"]) for x in plan], [
+            ("0.48.1", "0.6.104", "0.5.5"), ("0.49.0", "0.6.132", "0.5.6"),
+            ("0.50.1", "0.6.157", "0.5.7")])
+        self.assertFalse(release.release_plan("v0.5.5", self.package, report, False)[0]["matrix"])
+        for damage in ({"status": "fail"}, {"pluginVersion": "0.5.4"}, {"targets": []},
+                       {"targets": targets + [{"bb": "0.49.1", "sdk": "0.6.140"}]}):
+            with self.assertRaises(ValueError):
+                release.release_plan("v0.5.5", self.package, {**report, **damage}, True)
+        for count in (1, 2):
+            shorter = release.release_plan("v0.5.5", self.package, {**report, "targets": targets[:count]}, True)
+            self.assertEqual(len(shorter), count)
+
+    def test_variant_receipt_binds_exact_bb_sdk_and_npm_version_to_source_tag(self):
+        self.package["dependencies"][release.SDK_PACKAGE] = "0.6.104"
+        self.package["engines"] = {"bb": ">=0.48.1", "bbPluginSdk": ">=0.6.104 <0.7"}
+        self.package["bb"].update(server="server.ts", app="app.tsx", host="host.ts")
+        release.write_json(self.root / "package.json", self.package)
+        target = {"matrix": True, "bb": "0.50.1", "sdk": "0.6.157", "version": "0.5.7"}
+        release.prepare(self.root, "v0.5.5", target)
+        package = release.read_json(self.root / "package.json")
+        self.assertEqual(package["engines"], {"bb": "0.50.1", "bbPluginSdk": "0.6.157"})
+        self.assertEqual(package["dependencies"][release.SDK_PACKAGE], "0.6.157")
+        self.assertEqual(package["version"], "0.5.7")
+        dist = self.root / "dist"
+        dist.mkdir()
+        for kind in ("server", "app", "host"):
+            (self.root / package["bb"][kind]).touch()
+            (dist / f"{kind}.js").write_text("export default () => {}")
+            release.write_json(dist / f"{kind}.meta.json", {
+                "sdkMajor": 0, "sdkVersion": "0.6.157", "artifactFormatVersion": 1,
+                "pluginId": "svaib-workplace", "pluginVersion": "0.5.7",
+                "builtWith": {"bbVersion": "0.50.1", "pluginSdkVersion": "0.6.157"},
+            })
+        (dist / "app.css").touch()
+        view = self.root / "node_modules" / release.LOCAL_DEPENDENCY
+        view.mkdir(parents=True)
+        (view / "package.json").touch()
+        self.assertEqual(release.verify(self.root, "v0.5.5", target)["version"], "0.5.7")
+        with self.assertRaises(ValueError):
+            release.verify(self.root, "v0.5.6", target)
+        package["engines"]["bb"] = ">=0.48.1"
+        release.write_json(self.root / "package.json", package)
+        with self.assertRaisesRegex(ValueError, "constraints"):
+            release.verify(self.root, "v0.5.5", target)
+
+    def test_tag_reservation_keeps_empty_slots_and_rejects_future_tag_collisions(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True)
+
+        git("remote", "add", "origin", self.root.as_uri())
+        git("tag", "v0.5.4")
+        # A historical tag does not reserve any later slot.
+        release.check_tag_reservations(self.root, "v0.5.5", matrix=True)
+        release.check_tag_reservations(self.root, "v1.0.0", matrix=False)
+        release.write_json(self.root / "bb-compatibility.json", {"npmMatrix": True})
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Enable matrix")
+        git("tag", "v0.5.5")
+        for overlap in ("v0.5.6", "v0.5.7"):
+            for matrix in (True, False):
+                with self.assertRaisesRegex(ValueError, "overlaps v0.5.5"):
+                    release.check_tag_reservations(self.root, overlap, matrix=matrix)
+        release.check_tag_reservations(self.root, "v0.5.8", matrix=True)
+        git("tag", "v0.5.9")
+        with self.assertRaisesRegex(ValueError, "overlaps v0.5.9"):
+            release.check_tag_reservations(self.root, "v0.5.8", matrix=True)
+        release.check_tag_reservations(self.root, "v0.5.8", matrix=False)
+        # Both workflow entrypoints must run the guard for a legacy checkout.
+        release.write_json(self.root / "bb-compatibility.json", {})
+        release.write_json(self.root / "package.json", {**self.package, "version": "0.5.6"})
+        report = self.root / "report.json"
+        release.write_json(report, {})
+        commands = [
+            ["plan", "--root", str(self.root), "--report", str(report)],
+            ["publish-set", "--root", str(self.root), "--source-repo", str(self.root),
+             "--plan", '[{"version":"0.5.6","matrix":false}]'],
+        ]
+        for command in commands:
+            result = subprocess.run([sys.executable, release.__file__, *command, "--tag", "v0.5.6"],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("overlaps v0.5.5", result.stderr)
+
+    def test_publish_checks_entire_set_before_writes_and_skips_identical_versions(self):
+        plan = [{"version": "0.5.5", "matrix": True}, {"version": "0.5.6", "matrix": True}]
+        for item in plan:
+            v = item["version"]
+            lane = self.root / ("npm-" + v)
+            lane.mkdir()
+            tarball = lane / f"{release.NAME}-{v}.tgz"
+            tarball.write_bytes(v.encode())
+            release.receipt(tarball, lane / "receipt.json")
+        def matching(v):
+            return {"dist": {"shasum": release.hashlib.sha1(v.encode()).hexdigest()}}
+
+        for versions, error in [
+            ({"0.5.6": {"dist": {"shasum": "other"}}}, "different archive"),
+            ({"0.5.9": matching("0.5.9")}, "above published npm version 0.5.9"),
+            ({"0.5.6": matching("0.5.6")}, "Earlier variants are not visible"),
+        ]:
+            with patch.object(release, "registry_versions", return_value=versions), \
+                    patch.object(release.subprocess, "run") as publish:
+                with self.assertRaisesRegex(ValueError, error):
+                    release.publish_set(plan, self.root)
+                publish.assert_not_called()
+        with patch.object(release, "registry_versions", return_value={
+            "0.5.5": matching("0.5.5"), "0.6.0-beta.1": matching("0.6.0-beta.1"),
+        }), \
+                patch.object(release.subprocess, "run") as publish, patch.object(release, "wait_registry") as wait:
+            release.publish_set(plan, self.root)
+            publish.assert_called_once()
+            self.assertIn("0.5.6.tgz", publish.call_args.args[0][2])
+            self.assertEqual(wait.call_count, 2)
 
     def test_wrong_version_or_non_release_ref_refuses_prepare(self):
         for tag in ("main", "v0.5.6", "v0.5.5-beta.1", "v0.5.5;echo bad"):

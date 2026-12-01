@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk/host';
 import { browserContract } from './browser-contract';
+import { applyPiOpenRouter, inspectPiOpenRouter } from '../pi-openrouter-profile';
+import { verifyPiOpenRouter } from '../pi-openrouter-check';
+import { checkInstalledCodexHooks } from './hook-check';
 import { nativeHookAutomatic } from './hook-native';
 import { dirname, join } from 'node:path';
 import { inspectMigratedKimi, prepareKimi, refreshKimiCatalog, replaceKimiKey } from '../kimi-host';
@@ -102,6 +105,11 @@ export default experimental_defineHostEntry({ contract: browserContract, experim
     return null;
   },
   async kimiPiNativeInspect(_, context) { return inspectNativeKimiPi(await profilePath(context.experimental_paths.dataDir, 'kimi-pi-native'), context.signal); },
+  piOpenRouterInspect(input, context) { return inspectPiOpenRouter(context.signal, input); },
+  piOpenRouterApply({ setup, environmentCredential }, context) {
+    return applyPiOpenRouter(setup, context.signal, { environmentCredential });
+  },
+  piOpenRouterVerify({ tier }, context) { return verifyPiOpenRouter(context.experimental_paths.tempDir, tier, context.signal); },
   async kimiPiNativePrepare({ apiKey, replaceKey, diagnosticId }, context) {
     const log = kimiDiagnostics(diagnosticId ?? randomUUID(), 'host', event => context.experimental_emitSignal('kimiDiagnostic', event));
     const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-pi-native', context.signal);
@@ -136,6 +144,9 @@ export default experimental_defineHostEntry({ contract: browserContract, experim
     finally { await logKimiRuntime(root, context.signal, log); }
     return null;
   },
+  checkInstalledCodexHooks(receipt, context) {
+    return checkInstalledCodexHooks(receipt, context.signal, dirname(context.experimental_paths.dataDir));
+  },
   async automaticHooks(input, context) { return nativeHookAutomatic(input, context.signal); },
   async harnessMaintain({ target, options }, context) {
     const root = await profilePath(context.experimental_paths.dataDir, 'runtime-preparation');
@@ -146,7 +157,7 @@ export default experimental_defineHostEntry({ contract: browserContract, experim
       const result = await maintainHarness(target, options, context.signal,
         { legacyPluginRoot: dirname(context.experimental_paths.dataDir), persistentRoot: standaloneRoot() });
       if (result.pluginRoot) await onboardingContract(result.pluginRoot);
-      await record(result.pluginRoot ? null : result.message); return result;
+      await record(result.state === 'skipped' ? result.message : null); return result;
     } catch (error) {
       await record(error instanceof Error ? error.message.slice(0, 1000) : 'Не удалось проверить Harness. Повтори подготовку.'); throw error;
     }

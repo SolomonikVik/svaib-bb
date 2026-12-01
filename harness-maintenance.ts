@@ -1,5 +1,5 @@
 import { spawnNativeCommand } from './native-command';
-import { nativeHookAutomaticForProfile, withCodexHooks } from './account/hook-native';
+import { hostCodexRoot, nativeHookAutomaticForProfile, withCodexHooks, withCodexProfileWriter } from './account/hook-native';
 import { inspectHooks } from './account/hook-trust';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -13,7 +13,7 @@ import { replaceRegistration } from './scripts/replace-pi-registration.mjs';
 import { preserveCodexSkillChoices } from './codex-skill-preferences';
 import { onboardingContract } from './onboarding-contract';
 import { harnessInstallPreference } from './native-plugin-disabled';
-import { HARNESS_SOURCE, PI_HARNESS_SOURCE } from './harness-source';
+import { HARNESS_SOURCE, PI_HARNESS_SOURCE, officialGit } from './harness-source';
 export { HARNESS_SOURCE, PI_HARNESS_SOURCE } from './harness-source';
 
 export type HarnessTarget = { provider: 'codex' | 'claude-code' | 'acp-claude-kimi' | 'pi'; executable: string; args?: string[]; cwd: string; configRoot?: string };
@@ -219,13 +219,6 @@ async function maintainPi(target: HarnessTarget, options: { update: boolean; ins
     version: manifest.version, pluginRoot: join(root, 'plugins', 'svaib') };
 }
 
-const officialRepository = 'solomonikvik/svaib-plugin';
-function officialGit(source: unknown) {
-  if (typeof source !== 'string') return false;
-  const repo = source.toLowerCase().replace(/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/, '').replace(/\.git$/, '');
-  return repo === officialRepository;
-}
-
 async function marketplaceSource(codex: boolean, item: any, run: NativeRun, env: NodeJS.ProcessEnv) {
   let source = codex && item?.marketplaceSource;
   if (!source) {
@@ -264,7 +257,7 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
   if (!isAbsolute(target.executable) || !isAbsolute(target.cwd) || target.configRoot && !isAbsolute(target.configRoot)) throw new Error('Не подтверждён профиль Harness.');
   if (target.provider === 'pi') return maintainPi(target, options, signal, dependencies);
   const codex = target.provider === 'codex';
-  const root = target.configRoot ?? (codex ? process.env.CODEX_HOME : target.provider === 'acp-claude-kimi' && target.args?.[0]
+  const root = target.configRoot ?? (codex ? hostCodexRoot() : target.provider === 'acp-claude-kimi' && target.args?.[0]
     ? join(dirname(target.args[0]), 'claude') : process.env.CLAUDE_CONFIG_DIR) ?? join(homedir(), codex ? '.codex' : '.claude');
   const env = { ...process.env, [codex ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']: root };
   const run = dependencies.run ?? nativeManager(target, signal);
@@ -323,16 +316,16 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
   const current = await marketplaceSource(codex, rows[0], run, env);
   const sameLegacy = state === 'unchanged' && source.local && current.local === source.local;
   if (!current.official && !sameLegacy) return keepSource;
-  if (codex && options.trust) await (dependencies.trust ?? nativeHookAutomaticForProfile)(
+  if (codex && options.install && options.trust) await (dependencies.trust ?? nativeHookAutomaticForProfile)(
     { executable: target.executable, cwd: target.cwd }, signal, root);
   const item = rows[0];
   if (state === 'updated' && (typeof previousVersion !== 'string' || item.version === previousVersion)) state = 'checked';
-  const pluginRoot = codex ? await (dependencies.hookRoot ?? (() => withCodexHooks({ executable: target.executable, cwd: target.cwd }, signal, async rpc => {
+  const pluginRoot = !codex ? item.installPath : !options.install ? undefined : await (dependencies.hookRoot ?? (() => withCodexHooks({ executable: target.executable, cwd: target.cwd }, signal, async rpc => {
     const review = await inspectHooks(rpc, target.cwd);
     const roots = [...new Set(review.hooks.map(hook => dirname(dirname(hook.sourcePath))))];
     if (roots.length !== 1 || review.hooks.some(hook => hook.trustStatus !== 'trusted')) throw new Error('Хуки svaib ещё не подключены в этом профиле.');
     return roots[0];
-  }, root)))() : item.installPath;
+  }, root)))();
   return { state, message: state === 'unchanged' ? 'Harness установлен; обновление выключено.' : state === 'checked'
     ? 'Проверка обновления завершена; новая версия не подтверждена. Установленная версия сохранена.'
     : 'Harness подтверждён штатным менеджером. Новый процесс загрузит установленную версию.',
@@ -344,9 +337,11 @@ const managerJobs = new Map<string, Promise<MaintenanceResult>>();
 /** Serialize native managers for one profile, including foreground and idle checks. */
 export function maintainHarness(...args: Parameters<typeof maintainHarnessInside>): Promise<MaintenanceResult> {
   const target = args[0];
+  const run = () => { args[2].throwIfAborted(); return maintainHarnessInside(...args); };
+  if (target.provider === 'codex') return withCodexProfileWriter(target.configRoot ?? hostCodexRoot(), run);
   const key = JSON.stringify([target.provider, target.executable, target.args, target.configRoot]);
   const previous = managerJobs.get(key) ?? Promise.resolve();
-  const operation = previous.catch(() => {}).then(() => { args[2].throwIfAborted(); return maintainHarnessInside(...args); });
+  const operation = previous.catch(() => {}).then(run);
   managerJobs.set(key, operation);
   void operation.finally(() => { if (managerJobs.get(key) === operation) managerJobs.delete(key); }).catch(() => {});
   return operation;

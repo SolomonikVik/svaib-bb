@@ -1,84 +1,24 @@
 # npm publication
 
-The public package is `bb-plugin-svaib-workplace` on npmjs.com. Its identity and
-version match the BB plugin in this repository; its source stays on GitHub.
-Users paste `npm:bb-plugin-svaib-workplace` into BB's **Install from source**
-dialog. They do not need Git or an npm account for this installation.
+The public package is `bb-plugin-svaib-workplace` on npmjs.com. Users paste `npm:bb-plugin-svaib-workplace` without a version or dist-tag into BB's **Install from source** dialog. BB selects the newest version compatible with its own runtime.
 
 ## Automated releases
 
-New plugin releases from `0.5.8` must admit the latest stable patch of the current
-BB Desktop minor line and two previous lines, starting at the adopted baseline
-`0.48.1`. `bb-compatibility.json` defines this transition. Historical plugin tags
-are not retroactively evaluated or changed. The rule applies to the BB application. The BB plugin and Harness have independent releases.
+The compatibility preflight selects the latest stable patch of the current BB Desktop minor line and two preceding lines, starting with `0.48.1`. It resolves the exact SDK from each official BB tag and checks the source manifest against the whole window. Source tags with `npmMatrix: true` in `bb-compatibility.json` use the matrix. Older tags retain their original single-package route.
 
-Before building, `scripts/check-bb-compatibility.mjs` resolves official GitHub
-release tags and their Plugin SDK versions, and rejects `engines.bb` or
-`engines.bbPluginSdk` ranges that exclude a target. Metadata failures block the
-check; the matrix is never silently reduced. CI saves the dated report in the
-`bb-compatibility` artifact. Test selection and engine-range checks use the semver
-implementation shipped with the pinned build tool's npm. This gate does not
-prove runtime compatibility: loading, install/update, preserved settings and the
-changed user flow must also be accepted on each selected BB version before release.
-After publication, check that an unversioned npm install on the oldest supported
-target resolves the new plugin version. Raising SDK build dependencies does not
-authorize raising client minimums.
+### Versions and artifacts
 
-For a local preflight against an exported candidate (the parent output directory
-must exist):
+The Git tag matches the source manifest and identifies one release. It reserves three consecutive stable npm patch numbers, even if fewer variants are built. For example, source tag `v0.12.3` reserves npm versions `0.12.3–0.12.5`. Targets use them in ascending BB order. The next patch release starts at `v0.12.6` or later. Planning and publication reject overlapping Git tags. Choose the base tag above the highest published stable npm version. Each variant contains its source Git tag, commit, and BB/SDK pair in `npm-release.json`.
 
-```sh
-node scripts/check-bb-compatibility.mjs \
-  --package package.json --policy bb-compatibility.json \
-  --npm-package /path/to/bb-tool/node_modules/npm/package.json \
-  --output bb-compatibility-report.json
-```
+CI builds the three variants in parallel on Linux. Each uses the exact official BB builder, SDK pin, and `engines.bb` for its target. It updates the lockfile only in the build copy. There is no separate npm archive per OS, and generated files do not go into Git. An earlier BB patch is not assumed compatible just because it shares a minor version.
 
-`.github/workflows/publish-npm.yml` runs when a stable `vX.Y.Z` tag is pushed.
-The tag must match `package.json`. It installs locked production dependencies
-with lifecycle scripts disabled, builds with pinned `bb-app@0.48.1`, packs the
-plugin, then installs the tarball with `git` disabled. Checks cover all three
-BB bundles and their metadata, the bundled local View dependency, and the
-absence of the old Harness payload and installer. Consumer checks use Node
-22.23.4 (also pinned by the Kimi runtime helper), import the server bundle and
-check host syntax. The installed package is rejected if it contains esbuild,
-native add-ons, platform executables, or root installation/build hooks.
+### Verification and publication
 
-The build targets BB 0.48.1 / SDK 0.6.104, the oldest admitted runtime.
-Verification rejects artifacts built by another BB/SDK; pinning the plugin's
-SDK dependency alone does not select the builder's metadata version. Source
-compatibility with SDK 0.6.132 is checked separately from artifact creation.
+A clean BB instance installs the package by its unversioned address against a local test registry that advertises the full version set. It also installs a synthetic predecessor with ready bundles for the same SDK and exercises BB's native update to the candidate. CI checks the chosen archive, frontend and host RPC, and verifies that a non-default setting survives update and restart. The smoke test rejects server fallback to source and build-toolchain downloads. A separate consumer on Node 22.23.4 installs without Git or lifecycle scripts and verifies the three exact bundle metadata records, the bundled View component, and the absence of the old Harness payload, esbuild and platform executables.
 
-npm installation does not run this package's build/install hooks and preserves
-its prebuilt frontend. For SDK major zero, BB accepts a prebuilt server only
-when its exact SDK matches the runtime. A different SDK may cause BB to rebuild
-the server with its own cached toolchain, downloading that toolchain on first
-use. Thus npm is not an unconditional promise of no local compilation. Aligning
-the artifact with SDK104 prevents that fallback on BB0.48.1. Newer BB/SDK
-combinations require their own runtime acceptance.
+The publisher starts only after all targets pass. Before the first upload it checks all tarball SHA-256 receipts, existing npm versions and publication order. Identical published variants are skipped. A conflicting archive, a newer stable version outside the set, or a gap before an already visible variant stops publication before any write. CI uploads missing versions in order without waiting between uploads, then checks all registry hashes in parallel. If npm has accepted an upload but not made it visible, wait for the registry and rerun only the failed publish job using the original artifacts. Do not rebuild the same partially published tag. The compatibility report and individual `npm-<version>` artifacts are retained in Actions for 30 days.
 
-The rejected SDK132 artifact triggered esbuild0.28.1 download on a clean
-BB0.48.1 Linux runtime. Its official Darwin x64 binary declares Mach-O minimum
-macOS12, so this fallback must not be presented as a macOS11 remedy. Node24 is
-used on the CI runner; consumer checks remain Node22.23.4. A real macOS11.7.11
-Intel device remains an open acceptance check, including the reported
-`_SecTrustCopyCertificateChain` case, model adapter and external tools.
-
-The publish job receives only the verified tarball, checks its SHA256, and
-publishes that exact artifact. Build artifacts and source/hash receipts remain
-available in the Actions run for 30 days. A failed check prevents publication;
-an existing npm version is never overwritten. Registry confirmation waits up to
-fifteen minutes for npm's first-publication processing and compares the registry
-tarball hash to the verified artifact. Fix a failed run and rerun it; if npm
-accepted publication, do not rerun the publish job for that version merely
-because registry processing exceeded this wait.
-
-For an existing tag (including the first npm release `v0.5.5`), use **Actions →
-Publish npm package → Run workflow** on `main`. Enter the tag. Leave `publish`
-off for a build-only check; turn it on to publish. A manual run checks out the
-specified tag for plugin source and uses release tooling from the selected
-workflow ref. No version bump or replacement Git tag is needed merely to add
-an npm distribution of an already released plugin.
+For a build-only run, use **Actions → Publish npm package → Run workflow** on `main`, enter the source tag and leave `publish` off. Pushing a stable source tag triggers the publishing path. After publication, check a fresh unversioned install against public npm. The CI install/restart test does not replace approval of the changed user flow on target platforms.
 
 ## One-time npm setup
 

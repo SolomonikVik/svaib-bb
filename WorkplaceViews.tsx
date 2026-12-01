@@ -4,6 +4,7 @@ import type { Action, AspectId, AspectItem, SourceRef, Workspace, WorkspaceAspec
 import MetricsPanel from './MetricsPanel';
 import MetricsDashboardPanel from './MetricsDashboard';
 import { MetricsView } from './MetricsView';
+import { WorkspaceViewButton } from './WorkspaceTasksView';
 import { useMetricPreferences } from './use-metric-preferences';
 import './workplace-views.css';
 
@@ -104,7 +105,7 @@ function itemOnlyActions(workspace: Workspace): Set<string> {
     !action.aspectIds?.length && !aspectActionIds.has(action.id)).map(action => action.id));
 }
 
-export function WorkspaceOverview({ workspace, onNavigate, onSource, onAction }: ViewProps) {
+export function WorkspaceOverview({ workspace, accountId, onNavigate, onSource, onAction }: ViewProps) {
   const itemOnlyIds = itemOnlyActions(workspace);
   const eligibleActions = workspace.actions.filter(action => action.kind !== 'role' && action.available !== false &&
     !itemOnlyIds.has(action.id));
@@ -112,7 +113,10 @@ export function WorkspaceOverview({ workspace, onNavigate, onSource, onAction }:
   const quickActions = configuredActions.length ? configuredActions : eligibleActions;
   const first = workspace.sources[0];
   return <div className="svb-dashboard">
-    <header className="svb-compact-heading"><div><span className="svb-kicker">{workspace.eyebrow}</span><h1>{workspace.name}</h1></div><span className="svb-snapshot">Сводка · {dateLabel(workspace.snapshotAt)}</span></header>
+    <header className="svb-compact-heading"><div><span className="svb-kicker">{workspace.eyebrow}</span><h1>{workspace.name}</h1></div><div className="svb-overview-header-actions">
+      <span className="svb-snapshot">Сводка · {dateLabel(workspace.snapshotAt)}</span>
+      {workspace.companyId && accountId && <WorkspaceViewButton key={accountId + ':' + workspace.id} workspaceId={workspace.id} accountId={accountId} constructorView />}
+    </div></header>
     <section className="svb-summary" aria-label="Сводка">
       <article className="svb-summary-goal"><span className="svb-mini-label">{workspace.goalLabel || 'Куда идём'}</span><h2>{workspace.goal}</h2>{first && <button className="svb-text-button" onClick={() => onSource(first.id)}>{first.title}<Arrow /></button>}</article>
       <div className="svb-summary-signals"><span className="svb-mini-label">В поле внимания</span>{workspace.signals.length ? workspace.signals.slice(0, 2).map((signal, index) => <details className={`svb-summary-signal svb-summary-signal--${signal.tone}`} key={index}><summary><span className="svb-signal-dot" /><span>{signal.title}</span><span className="svb-expand-mark">+</span></summary><p>{signal.text}</p>{workspace.sources.some(s => s.id === signal.sourceId) && <button className="svb-text-button" onClick={() => onSource(signal.sourceId)}>Открыть источник<Arrow /></button>}</details>) : <p className="svb-empty-copy">В сводке пока нет отдельных сигналов.</p>}
@@ -150,7 +154,9 @@ export function AspectPage(props: ViewProps & { aspectId: AspectId }) {
   const refreshAction = workspace.actions.find(action => action.effect === 'metrics-refresh');
   const serverMetrics = aspectId === 'metrics' && !!workspace.companyId && !!props.accountId;
   return <section className="svb-depth-page"><Breadcrumb onNavigate={onNavigate} aspectId={aspectId} />
-    {!serverMetrics && <header className="svb-depth-heading"><span className={`svb-aspect-badge svb-aspect--${aspectId}`}><AspectIcon id={aspectId} /></span><div><h1>{meta.title}</h1><p>{aspect?.summary || meta.hint}</p></div></header>}
+    {!serverMetrics && <header className="svb-depth-heading"><span className={`svb-aspect-badge svb-aspect--${aspectId}`}><AspectIcon id={aspectId} /></span><div><h1>{meta.title}</h1><p>{aspect?.summary || meta.hint}</p></div>
+      {aspectId === 'projects' && workspace.companyId && props.accountId && <WorkspaceViewButton key={`${props.accountId}:${workspace.id}`} workspaceId={workspace.id} accountId={props.accountId} />}
+    </header>}
     <nav className="svb-aspect-switcher" aria-label="Ракурсы управления">{ASPECTS.map(a => <button key={a.id} aria-current={a.id === aspectId ? 'page' : undefined} onClick={() => onNavigate({ kind: 'aspect', aspectId: a.id })}>{a.title}</button>)}</nav>
     <div className="svb-depth-layout"><main className="svb-depth-content">{!serverMetrics && <div className="svb-content-heading"><h2>{meta.content}</h2><span>Снимок · {dateLabel((aspectId === 'metrics' && workspace.metricsDashboard?.preparedAt) || aspect?.snapshotAt || workspace.snapshotAt)}</span></div>}
       {serverMetrics && <MetricsView key={`${props.accountId}:${workspace.id}`} workspaceId={workspace.id} accountId={props.accountId!} />}

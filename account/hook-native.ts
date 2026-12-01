@@ -69,16 +69,31 @@ export async function withCodexHooks<T>(input: { executable: string; cwd: string
   }
 }
 
-export const nativeHookAutomaticForProfile = (input: { executable: string; cwd: string }, signal: AbortSignal, configRoot: string) =>
+export const hostCodexRoot = () => process.env.CODEX_HOME || join(homedir(), '.codex');
+
+// Serialize our changes to one config.toml, including native marketplace installs.
+const writers = new Map<string, Promise<unknown>>();
+export async function withCodexProfileWriter<T>(configRoot: string, operation: () => Promise<T>): Promise<T> {
+  const path = resolve(configRoot);
+  const key = process.platform === 'win32' ? path.toLowerCase() : path;
+  const previous = writers.get(key) ?? Promise.resolve();
+  const job = previous.catch(() => {}).then(operation);
+  writers.set(key, job);
+  try { return await job; } finally { if (writers.get(key) === job) writers.delete(key); }
+}
+
+export const nativeHookAutomaticForProfile = (input: { executable: string; cwd: string }, signal: AbortSignal,
+  configRoot: string, automaticSource?: (config: any) => Promise<boolean>) =>
   withCodexHooks(input, signal, async rpc => {
-    const review = await inspectHooks(rpc, input.cwd);
+    const review = await inspectHooks(rpc, input.cwd, automaticSource !== undefined);
     signal.throwIfAborted();
-    const result = await approveHooks(rpc, input.cwd, review.fingerprint);
-    return { ...result, changed: review.hooks.some(hook => hook.trustStatus !== 'trusted') };
+    if (review.hooks.every(hook => hook.trustStatus === 'trusted')) return { ...review, changed: false };
+    const result = await approveHooks(rpc, input.cwd, review.fingerprint, automaticSource);
+    return { ...result, changed: result.hooks.every(hook => hook.trustStatus === 'trusted') };
   }, configRoot);
 
 export const nativeHookAutomatic = (input: { executable: string; cwd: string }, signal: AbortSignal) => {
   const root = join(homedir(), '.codex');
   if (process.env.CODEX_HOME && resolve(process.env.CODEX_HOME) !== root) throw new Error('Нестандартный профиль Codex требует явной проверки рабочего места.');
-  return nativeHookAutomaticForProfile(input, signal, root);
+  return withCodexProfileWriter(root, () => nativeHookAutomaticForProfile(input, signal, root));
 };

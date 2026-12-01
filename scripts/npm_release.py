@@ -1,6 +1,7 @@
 """Prepare and verify the npm distribution of an already exported BB plugin."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -15,9 +16,12 @@ import urllib.parse
 NAME = "bb-plugin-svaib-workplace"
 REPOSITORY = "https://github.com/SolomonikVik/svaib-bb"
 LOCAL_DEPENDENCY = "bb-plugin-svaib-view-pilot"
-# Match the oldest admitted BB so its SDK0 backend can use the prebuilt bundle.
+# Historical tags keep their original single-artifact build.
 BUILD_BB_VERSION = "0.48.1"
 BUILD_SDK_VERSION = "0.6.104"
+SDK_PACKAGE = "@get-bb/plugin-sdk"
+NPM_PATCH_SLOTS = 3
+STABLE_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 FILES = [
     "*.ts", "*.tsx", "*.css", "tsconfig.json", "assets/", "components/",
     "dist/", "account/", "npm-release.json",
@@ -37,13 +41,68 @@ def write_json(path, value):
 
 
 def validate_identity(package, tag):
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+    if not tag.startswith("v") or not STABLE_VERSION.fullmatch(tag[1:]):
         raise ValueError("Use a stable release tag: vX.Y.Z")
     if package.get("name") != NAME or package.get("version") != tag[1:]:
         raise ValueError("Release tag must match the plugin package name and version")
 
 
-def prepare(root, tag):
+def version_key(version):
+    validate_identity({"name": NAME, "version": version}, "v" + version)
+    return tuple(map(int, version.split(".")))
+
+
+def release_plan(tag, package, report, matrix_enabled):
+    validate_identity(package, tag)
+    if not matrix_enabled:
+        return [{"bb": BUILD_BB_VERSION, "sdk": BUILD_SDK_VERSION, "version": tag[1:], "matrix": False}]
+    targets = report["targets"]
+    if (report["status"] != "pass" or report["pluginVersion"] != tag[1:]
+            or not 1 <= len(targets) <= NPM_PATCH_SLOTS
+            or len({version_key(t["bb"])[:2] for t in targets}) != len(targets)):
+        raise ValueError("Expected a passing compatibility report for this tag with one target per minor line")
+    major, minor, patch = version_key(tag[1:])
+    entries = []
+    for offset, target in enumerate(sorted(targets, key=lambda t: version_key(t["bb"]))):
+        version_key(target["sdk"])
+        entries.append({"bb": target["bb"], "sdk": target["sdk"],
+                        "version": f"{major}.{minor}.{patch + offset}", "matrix": True})
+    return entries
+
+
+def check_tag_reservations(repo, tag, matrix):
+    """A matrix tag owns three patch slots even if not all of them are built."""
+    validate_identity({"name": NAME, "version": tag[1:]}, tag)
+    major, minor, patch = version_key(tag[1:])
+    width = NPM_PATCH_SLOTS if matrix else 1
+    neighbors = [
+        f"refs/tags/v{major}.{minor}.{p}"
+        for p in range(max(0, patch - NPM_PATCH_SLOTS + 1), patch + width)
+        if p != patch
+    ]
+    if not neighbors:
+        return
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True)
+
+    for line in git("ls-remote", "--tags", "--refs", "origin", *neighbors).splitlines():
+        _, ref = line.split("\t")
+        if ref not in neighbors:
+            raise ValueError(f"Unexpected tag returned by origin: {ref}")
+        other_tag = ref.removeprefix("refs/tags/")
+        other_patch = version_key(other_tag[1:])[2]
+        if other_patch < patch:
+            # An older historical tag only uses its own patch number.
+            git("fetch", "--quiet", "--depth=1", "--no-tags", "origin", ref)
+            if not git("ls-tree", "--name-only", "FETCH_HEAD", "--", "bb-compatibility.json").strip():
+                continue
+            if json.loads(git("show", "FETCH_HEAD:bb-compatibility.json")).get("npmMatrix") is not True:
+                continue
+        raise ValueError(f"npm patch reservation overlaps {other_tag}; choose a free version for {tag}")
+
+
+def prepare(root, tag, target=None):
     package = read_json(root / "package.json")
     validate_identity(package, tag)
     check_independent_package(root)
@@ -55,6 +114,14 @@ def prepare(root, tag):
     for name, value in dependencies.items():
         if name != LOCAL_DEPENDENCY and not re.fullmatch(r"[0-9^~*<>=| .xX-]+", value):
             raise ValueError("Only registry version dependencies are allowed: " + name)
+    if target and target["matrix"]:
+        for field in ("bb", "sdk", "version"):
+            version_key(target[field])
+        if SDK_PACKAGE not in dependencies:
+            raise ValueError("Expected a production dependency on the plugin SDK")
+        package["version"] = target["version"]
+        package["engines"] = {"bb": target["bb"], "bbPluginSdk": target["sdk"]}
+        dependencies[SDK_PACKAGE] = target["sdk"]
     package.pop("private", None)
     package["description"] = package["bb"]["description"]
     package["repository"] = {"type": "git", "url": "git+" + REPOSITORY + ".git"}
@@ -73,6 +140,7 @@ def prepare(root, tag):
     write_json(root / "npm-release.json", {
         "repository": REPOSITORY, "tag": tag, "commit": revision,
         "pluginVersion": package["version"],
+        **({"target": target} if target and target["matrix"] else {}),
     })
 
 
@@ -102,31 +170,42 @@ def verify_portable(root):
         raise ValueError("The published plugin must not have installation/build hooks")
 
 
-def verify_build_sdk(meta, kind):
+def verify_build_sdk(meta, kind, bb=BUILD_BB_VERSION, sdk=BUILD_SDK_VERSION):
     built = meta.get("builtWith", {})
-    if (meta.get("sdkVersion") != BUILD_SDK_VERSION
-            or built.get("pluginSdkVersion") != BUILD_SDK_VERSION
-            or built.get("bbVersion") != BUILD_BB_VERSION):
+    if (meta.get("sdkVersion") != sdk
+            or built.get("pluginSdkVersion") != sdk
+            or built.get("bbVersion") != bb):
         raise ValueError("Bundle must use the supported build target "
-                         + BUILD_BB_VERSION + "/" + BUILD_SDK_VERSION + ": " + kind)
+                         + bb + "/" + sdk + ": " + kind)
 
 
-def verify(root, tag):
+def verify(root, tag, target=None):
     package = read_json(root / "package.json")
-    validate_identity(package, tag)
+    is_matrix = target and target["matrix"]
+    version = target["version"] if is_matrix else tag[1:]
+    validate_identity(package, "v" + version)
+    if is_matrix and (package.get("engines") != {"bb": target["bb"], "bbPluginSdk": target["sdk"]}
+                      or package.get("dependencies", {}).get(SDK_PACKAGE) != target["sdk"]
+                      or not {"server", "app", "host"} <= package["bb"].keys()):
+        raise ValueError("Package constraints, SDK dependency or declared entries do not match the target")
     if package.get("private") or LOCAL_DEPENDENCY not in package.get("bundleDependencies", []):
         raise ValueError("Package must be public and include the local View dependency")
-    if read_json(root / "npm-release.json")["tag"] != tag:
+    source = read_json(root / "npm-release.json")
+    if (source["tag"] != tag or source["pluginVersion"] != version
+            or (is_matrix and source.get("target") != target)):
         raise ValueError("Release receipt does not match the tag")
     for kind in ("server", "app", "host"):
         if kind not in package["bb"]:
             continue
         meta = read_json(root / f"dist/{kind}.meta.json")
-        if meta.get("pluginId") != "svaib-workplace" or meta.get("pluginVersion") != tag[1:]:
+        if meta.get("pluginId") != "svaib-workplace" or meta.get("pluginVersion") != version:
             raise ValueError("Bundle identity mismatch: " + kind)
         if meta.get("artifactFormatVersion") != 1:
             raise ValueError("Unsupported bundle format: " + kind)
-        verify_build_sdk(meta, kind)
+        if is_matrix:
+            verify_build_sdk(meta, kind, target["bb"], target["sdk"])
+        else:
+            verify_build_sdk(meta, kind)
         if (root / f"dist/{kind}.js").stat().st_size == 0:
             raise ValueError("Empty bundle: " + kind)
         if not (root / package["bb"][kind]).is_file():
@@ -150,6 +229,60 @@ def receipt(tarball, output):
     raw = tarball.read_bytes()
     write_json(output, {"filename": tarball.name, "bytes": len(raw),
                         "sha256": hashlib.sha256(raw).hexdigest()})
+
+
+def registry_versions():
+    request = urllib.request.Request(f"https://registry.npmjs.org/{NAME}", headers={
+        "Accept": "application/vnd.npm.install-v1+json", "Cache-Control": "no-cache",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)["versions"]
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        return {}
+
+
+def publish_set(entries, root):
+    """Check every artifact and occupied version before the first write to npm."""
+    if not entries:
+        raise ValueError("Cannot publish an empty release set")
+    published = registry_versions()
+    publish = []
+    checked = []
+    for target in sorted(entries, key=lambda item: version_key(item["version"])):
+        version = target["version"]
+        directory = root / ("npm-" + version)
+        path = directory / f"{NAME}-{version}.tgz"
+        recorded = read_json(directory / "receipt.json")
+        raw = path.read_bytes()
+        if recorded != {"filename": path.name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}:
+            raise ValueError("Verified archive has changed: " + path.name)
+        existing = published.get(version)
+        if existing is None:
+            publish.append((version, path))
+        elif existing["dist"]["shasum"] != hashlib.sha1(raw).hexdigest():
+            raise ValueError(f"npm version {version} belongs to a different archive; choose a fresh release tag")
+        checked.append((version, path))
+    if entries[0].get("matrix") and publish:
+        planned = {version for version, _ in checked}
+        base = version_key(checked[0][0])
+        higher = [version for version in published
+                  if STABLE_VERSION.fullmatch(version) and version not in planned and version_key(version) >= base]
+        if higher:
+            raise ValueError(f"Source tag must be above published npm version {max(higher, key=version_key)}")
+        first_missing = version_key(publish[0][0])
+        if any(version in published and version_key(version) > first_missing for version in planned):
+            raise ValueError("Earlier variants are not visible yet; wait for npm and retry the original publish job")
+    # Upload in version order so the last successful upload sets latest to the
+    # current BB variant. Do not wait for npm replication between uploads.
+    for _, path in publish:
+        subprocess.run(["npm", "publish", str(path), "--access", "public"], check=True)
+    if not publish:
+        print("All verified variants are already in the registry")
+    with ThreadPoolExecutor(max_workers=len(checked)) as executor:
+        list(executor.map(lambda item: wait_registry("v" + item[0], item[1], 900), checked))
 
 
 def wait_registry(tag, tarball, timeout):
@@ -209,15 +342,31 @@ def check_oidc():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "verify", "receipt", "wait-registry", "check-oidc"))
+    parser.add_argument("action", choices=("prepare", "verify", "receipt", "wait-registry", "check-oidc", "plan", "publish-set"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--tarball", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--target", type=json.loads)
+    parser.add_argument("--plan", type=json.loads)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--source-repo", type=Path)
     args = parser.parse_args()
     if args.action == "check-oidc":
         check_oidc()
+    elif args.action == "plan":
+        policy = args.root / "bb-compatibility.json"
+        enabled = policy.is_file() and read_json(policy).get("npmMatrix") is True
+        plan = release_plan(args.tag, read_json(args.root / "package.json"), read_json(args.report), enabled)
+        check_tag_reservations(args.root, args.tag, enabled)
+        print(json.dumps(plan, separators=(",", ":")))
+    elif args.action == "publish-set":
+        if args.plan:
+            if args.source_repo is None or not args.tag:
+                parser.error("publication requires --source-repo and --tag")
+            check_tag_reservations(args.source_repo, args.tag, args.plan[0]["matrix"])
+        publish_set(args.plan, args.root)
     elif args.action == "wait-registry":
         if not args.tag or not args.tarball:
             parser.error("wait-registry requires --tag and --tarball")
@@ -230,7 +379,8 @@ def main():
         if not args.root or not args.tag:
             parser.error("prepare/verify require --root and --tag")
         root = args.root.resolve()
-        result = prepare(root, args.tag) if args.action == "prepare" else verify(root, args.tag)
+        operation = prepare if args.action == "prepare" else verify
+        result = operation(root, args.tag, args.target)
         print(json.dumps(result))
 
 

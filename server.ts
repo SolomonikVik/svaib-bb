@@ -4,6 +4,7 @@ import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { defineRpcContract, type BbPluginApi, type PluginAgentConfiguration, type PluginAgentConfigurationContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { registerKimiSetup } from './kimi-setup';
+import { registerPiOpenRouterSetup } from './pi-openrouter-setup';
 import { registerRuntimeGate } from './runtime-gate';
 import { migrateSimplifiedWorkplace } from './simplification-migration';
 import { kimiCheckMetadataSchema } from './kimi-contract';
@@ -20,6 +21,7 @@ import { createViewPluginContext, type PersistentRootValidator } from './view-na
 import { companyWorkspaceRpc, createCompanyWorkspaces, isCompanyWorkspace, matchesCompanyProfileScope, type CompanyProfileScope } from './company-workspaces';
 import { userPreferencesRpc } from './user-preferences-contract';
 import { createUserPreferences } from './user-preferences';
+import { openRouterImageTools, openRouterMediaSettings, registerOpenRouterMedia } from './openrouter-media';
 
 const actionInput = z.object({ workspaceId: idSchema, actionId: idSchema, aspectId: aspectIdSchema.optional(), itemId: idSchema.optional() }).strict();
 const actionMetadata = actionInput.extend({ schema: z.literal(1) }).strict();
@@ -158,17 +160,26 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     autoTrustCodexHooks: { type: 'boolean', label: 'Автоматически принимать хуки svaib в Codex', default: true },
     configPath: { type: 'string', label: 'Локальное описание пространств (абсолютный путь на BB-сервере)', default: '' },
     productionOAuthSession: { type: 'string', label: 'Подключение svaib (служебное, не редактировать)', secret: true },
+    ...openRouterMediaSettings,
+  });
+  const initialSettings = await settings.get();
+  let imageTools = openRouterImageTools(initialSettings);
+  const media = registerOpenRouterMedia(bb, () => settings.get());
+  settings.onChange((next, prev) => {
+    imageTools = openRouterImageTools(next);
+    if (next.openRouterTranscription !== prev.openRouterTranscription ||
+        (next.openRouterTranscription && next.openRouterApiKey !== prev.openRouterApiKey)) void media.syncVoice();
   });
   let prepareKimiForComputer: ((provider: string) => Promise<void>) | undefined;
   const runtime = registerRuntimeGate(bb, async () => {
     const value = await settings.get(); return { update: value.autoUpdateHarness, trust: value.autoTrustCodexHooks };
   }, async provider => { await prepareKimiForComputer?.(provider); });
-  const initialSettings = await settings.get();
   let configPath = initialSettings.configPath;
   const skillCatalogs = new Map<string, SkillCatalog>();
   const skillScope = (workspace: CatalogWorkspace) => JSON.stringify([workspace.projectId, workspace.environmentId, workspace.hostId]);
   settings.onChange(next => { configPath = next.configPath; skillCatalogs.clear(); });
   const primaryHostId = (await bb.sdk.system.config()).primaryHostId;
+  registerPiOpenRouterSetup(bb, primaryHostId);
   const kimi = await registerKimiSetup(bb, primaryHostId, async () => {
     const value = await settings.get(); return { update: value.autoUpdateHarness, trust: value.autoTrustCodexHooks };
   });
@@ -216,15 +227,14 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     onScopesChanged: scopes => { claimedScopes = scopes; } });
   claimedLegacy = new Set(await companies.claimedLegacyIds());
   claimedScopes = await companies.claimedScopes();
-  const metricsView = registerMetricsViewModule(bb, { account, validatePersistentRootForTesting,
-    resolveWorkspace: async id => {
-      const catalog = await companies.catalog();
-      const page = catalog.workspaces.find(item => item.visible && item.workspace.id === id);
-      if (!page || page.member.account_id !== catalog.accountId) throw new Error('Рабочее место компании недоступно.');
-      return page;
-    },
-  });
-  const view = registerViewModule(bb, { account, validatePersistentRootForTesting });
+  const resolveWorkspace = async (id: string) => {
+    const catalog = await companies.catalog();
+    const page = catalog.workspaces.find(item => item.visible && item.workspace.id === id);
+    if (!page || page.member.account_id !== catalog.accountId) throw new Error('Рабочее место компании недоступно.');
+    return page;
+  };
+  const metricsView = registerMetricsViewModule(bb, { account, validatePersistentRootForTesting, resolveWorkspace });
+  const view = registerViewModule(bb, { account, validatePersistentRootForTesting, resolveWorkspace });
   workContext = createViewPluginContext({ sdk: bb.sdk, kv: bb.storage.kv, account, validatePersistentRootForTesting });
   const contextTool = 'svaib_workspace_context';
   bb.agents.registerTool({ name: contextTool,
@@ -285,11 +295,11 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     }
     const base = own && metricsView.isTask(context.pluginMetadata) ? metricsView.configure(context)
       : own ? workplaceConfiguration(context) : { tools: [], skills: [] };
-    if (!supportsConnection(context.provider.id)) return base;
+    if (!supportsConnection(context.provider.id)) return { ...base, tools: [...(base.tools ?? []), ...imageTools] };
     const visual = view.configure(context);
     const instructions = base.instructions;
     return {
-      tools: [...new Set([...(base.tools ?? []), ...(visual.tools ?? []), ...(own ? [] : [metricsView.tool])])],
+      tools: [...new Set([...(base.tools ?? []), ...(visual.tools ?? []), ...(own ? [] : [metricsView.tool]), ...imageTools])],
       skills: [...new Set([...(base.skills ?? []), ...(visual.skills ?? [])])],
       ...(instructions ? { instructions } : {}),
     };

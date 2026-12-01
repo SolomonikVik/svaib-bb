@@ -1,5 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
+import { installedHookStamp } from './account/hook-stamp';
+import { setTimeout as delay } from 'node:timers/promises';
 import { browserContract } from './account/browser-contract';
 import { supportsConnection, type ConnectionProvider } from './account/connection-providers';
 import { runtimeSignals, type RuntimeContext, type RuntimeView } from './runtime-contract';
@@ -11,6 +13,39 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
   const probes = new Map<string, Promise<RuntimeView>>(), jobs = new Map<string, Promise<RuntimeView>>();
   const computerJobs = new Map<string, { scope: string; abort: AbortController; result: Promise<RuntimeView> }>();
   const abort = new AbortController(); bb.onDispose(() => abort.abort());
+  bb.background.service('codex-hook-check', {
+    async start(signal) {
+      let checked: { hostId: string; root: string; stamp: string; boundAt: number } | undefined;
+      let failed = false;
+      while (!signal.aborted) {
+        try {
+          if ((await maintenance()).trust) {
+            const { primaryHostId } = await bb.sdk.system.config();
+            if (primaryHostId) {
+              // The SDK guarantees primaryHostId is the server's local enrolled host.
+              // A different filesystem, permissions or an expired binding falls back to the host.
+              const known = checked?.hostId === primaryHostId ? checked : undefined;
+              const fresh = known && Date.now() - known.boundAt < 60 * 60_000;
+              const local = fresh ? await installedHookStamp(known.root, signal).catch(() => null) : null;
+              if (!known || local?.stamp !== known.stamp) {
+                const receipt = await client.call('checkInstalledCodexHooks', known?.stamp ?? null, {
+                  hostId: primaryHostId, signal, timeoutMs: 45_000,
+                });
+                checked = receipt ? { ...receipt, hostId: primaryHostId, boundAt: Date.now() } : undefined;
+              }
+            } else checked = undefined;
+          } else checked = undefined;
+          failed = false;
+        } catch {
+          checked = undefined;
+          if (!failed && !signal.aborted) bb.log.warn('Не удалось проверить хуки svaib в Codex. Следующая попытка через 5 минут.');
+          failed = true;
+        }
+        try { await delay(5 * 60_000, undefined, { signal }); }
+        catch (error) { if (!signal.aborted) throw error; }
+      }
+    },
+  });
   async function localHost(hostId: string) {
     if ((await bb.sdk.system.config()).primaryHostId !== hostId) throw new Error('Подготовка доступна только на текущем компьютере исполнения.');
     return hostId;
@@ -105,12 +140,12 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
     } else result = await client.call('runtimeInspect', initial.context, { hostId: initial.hostId, signal: abort.signal, timeoutMs: 45_000 });
     if (JSON.stringify(await computer(threadId)) !== JSON.stringify(initial)) throw new Error('Рабочее место изменилось. Повтори подготовку.');
     if (repair) return result;
+    // The mark outlives a skip: its reason reaches the view as operationError and must not erase the receipt.
     const saved = await bb.storage.kv.get<string>(receiptKey).catch(() => undefined);
-    const previouslyPrepared = Boolean(saved && result.status === 'ready' && !result.operationError &&
-      !result.installerUncertain && signature(result) === saved);
-    if (saved && !previouslyPrepared) await bb.storage.kv.delete(receiptKey).catch(() => {});
+    const marked = Boolean(saved && result.status === 'ready' && !result.installerUncertain && signature(result) === saved);
+    if (saved && !marked) await bb.storage.kv.delete(receiptKey).catch(() => {});
     if (result.status !== 'ready') return result;
-    return { ...result, status: 'idle', previouslyPrepared, message: previouslyPrepared
+    return { ...result, status: 'idle', previouslyPrepared: marked && !result.operationError, message: marked
       ? 'Подготовка пройдена ранее. Компоненты компьютера доступны.'
       : 'Компоненты доступны. Кнопка подготовки проверит исполнение хуков установленного Harness.' };
   }
@@ -123,15 +158,17 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
       const initial = await computer(thread.id);
       if (!initial.context?.executable || !initial.cwd) return;
       const key = 'harness-maintenance:v1:' + createHash('sha256').update(JSON.stringify(initial)).digest('hex');
-      if (maintaining.has(key) || Number(await bb.storage.kv.get(key) ?? 0) > Date.now()) return;
+      // Take the in-memory slot before the first await: two idles in one environment must reach the host once.
+      if (maintaining.has(key)) return;
       maintaining.add(key);
       try {
+        if (Number(await bb.storage.kv.get(key) ?? 0) > Date.now()) return;
         // Throttle failures too. A package check never generates a chat message.
         await bb.storage.kv.set(key, Date.now() + 24 * 60 * 60_000);
         const result = await client.call('harnessMaintain', { target: { provider: initial.context.provider, executable: initial.context.executable, ...(initial.context.args ? { args: initial.context.args } : {}), cwd: initial.cwd },
-          options: { ...preferences, install: false } }, { hostId: initial.hostId, signal: abort.signal, timeoutMs: 5 * 60_000 });
-        if (['updated', 'installed', 'skipped'].includes(result.state))
-          await bb.storage.kv.delete(preparationKey(initial));
+          options: { update: preferences.update, trust: false, install: false } }, { hostId: initial.hostId, signal: abort.signal, timeoutMs: 5 * 60_000 });
+        // A skip changed nothing; only a real update asks for the hooks to be re-verified.
+        if (result.state === 'updated') await bb.storage.kv.delete(preparationKey(initial));
       } finally { maintaining.delete(key); }
     } catch { if (!abort.signal.aborted) bb.log.warn('Автообновление Harness не подтверждено. Действующая установка и источник сохранены.'); }
   });

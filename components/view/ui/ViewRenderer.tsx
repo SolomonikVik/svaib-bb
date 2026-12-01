@@ -8,6 +8,8 @@ import type { Block, View } from '../src/model';
 import { ScaffoldEditor, clearScaffoldDrafts, viewErrorMessage } from './ScaffoldEditor';
 import './view.css';
 import MetricsDashboardPanel, { type MetricDiscussion, type MetricPreferences } from './MetricsDashboard';
+import { CurrentTasksPanel, type OpenTaskSource } from './CurrentTasksPanel';
+import type { LocalTaskLinks } from '../src/current-tasks';
 
 export type ViewDiscussion = MetricDiscussion & { viewId: string; revision: number; blockId: string };
 
@@ -67,13 +69,13 @@ function rememberSnapshot(key: string | undefined, view: View) {
   while (snapshots.size > SNAPSHOT_LIMIT) snapshots.delete(snapshots.keys().next().value!);
 }
 
-type SurfaceProps = { transport: ViewTransport; invalidate?: number; cacheKey?: string; embedded?: boolean; onDiscuss?: (context: ViewDiscussion) => void; metricsPreferences?: MetricPreferences; metricsActions?: (view: View) => ReactNode };
+type SurfaceProps = { transport: ViewTransport; invalidate?: number; cacheKey?: string; embedded?: boolean; onDiscuss?: (context: ViewDiscussion) => void; metricsPreferences?: MetricPreferences; metricsActions?: (view: View) => ReactNode; openTaskSource?: { workspaceKey: string; open: OpenTaskSource }; taskShareUrl?: string; localTaskLinks?: LocalTaskLinks };
 export function ViewSurface(props: SurfaceProps) {
   if (props.embedded) return <div className="view-embedded"><ViewContent {...props} /></div>;
   return <div className="view-bb-page"><div className="view-frame"><ViewContent {...props} /></div></div>;
 }
 
-function ViewContent({ transport, invalidate = 0, cacheKey, embedded = false, onDiscuss, metricsPreferences, metricsActions }: SurfaceProps) {
+function ViewContent({ transport, invalidate = 0, cacheKey, embedded = false, onDiscuss, metricsPreferences, metricsActions, openTaskSource, taskShareUrl, localTaskLinks }: SurfaceProps) {
   const cached = cacheKey ? snapshots.get(cacheKey) : undefined;
   const [view, setView] = useState<View | null>(cached ?? null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set(cached?.submission?.selectedIds ?? []));
@@ -167,6 +169,7 @@ function ViewContent({ transport, invalidate = 0, cacheKey, embedded = false, on
   if (!view || verifiedTransport !== transport) return <section className="sv-view"><p role="status">{error || 'Открываю представление…'}</p>{error && <button onClick={() => void load()}>Повторить</button>}</section>;
   const onlyBlock = view.document.blocks.length === 1 ? view.document.blocks[0] : null;
   const onlyMetrics = onlyBlock?.type === 'metrics';
+  const onlyCurrentTasks = onlyBlock?.type === 'current-tasks';
   const liveActions = online && verifiedTransport === transport;
   if (view.publication && view.publicationReady === false) return <main className="sv-view sv-view-metrics" data-view-id={view.id} data-revision={view.revision}>
     <h1>{view.document.title}</h1>
@@ -178,20 +181,21 @@ function ViewContent({ transport, invalidate = 0, cacheKey, embedded = false, on
     {error && <p role="alert" className="view-error">{error}</p>}
     <ScaffoldEditor block={onlyBlock} view={view} transport={editorTransport} receive={receive} cacheKey={cacheKey && `${cacheKey}:${onlyBlock.id}`} />
   </main>;
-  return <main className={`sv-view${onlyMetrics ? ' sv-view-metrics' : ''}`} data-view-id={view.id} data-revision={view.revision}>
+  return <main className={`sv-view${onlyMetrics ? ' sv-view-metrics' : onlyCurrentTasks ? ' sv-view-current-tasks' : ''}`} data-view-id={view.id} data-revision={view.revision}>
     {!embedded && !onlyMetrics && <header className="view-header"><div><span className="view-eyebrow">svaib · View</span><h1>{view.document.title}</h1><p>{view.document.description}</p></div>
-      <span className="view-connection">{online ? 'Подключён' : 'Нет связи'}</span></header>}
-    {!onlyMetrics && <div className="view-toolbar">{owners.length > 0 && <label>Ответственный <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">Все</option>{owners.map(owner => <option key={owner}>{owner}</option>)}</select></label>}
+      <span className={`view-connection${online ? '' : ' is-offline'}`}>{online ? 'Подключён' : 'Нет связи'}</span></header>}
+    {!onlyMetrics && !onlyCurrentTasks && <div className="view-toolbar">{owners.length > 0 && <label>Ответственный <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">Все</option>{owners.map(owner => <option key={owner}>{owner}</option>)}</select></label>}
       <button className="view-secondary" title="Перечитать сохранённое представление; источники обновляет агент" onClick={() => { setError(''); void load(); }}>Перечитать представление</button></div>
     }
     {error && <div role="alert" className="view-error">{error}{onlyMetrics && <button className="view-secondary" onClick={() => void load()}>Повторить загрузку</button>}</div>}
     <div className={`view-blocks view-${view.document.layout}`}>
-      {view.document.blocks.map(block => <section key={block.id} className={`view-card view-block-${block.type}`} data-block-id={block.id}>{block.type !== 'metrics' && <h2>{block.title}</h2>}
+      {view.document.blocks.map(block => <section key={block.id} className={`view-card view-block-${block.type}`} data-block-id={block.id}>{block.type !== 'metrics' && (!onlyCurrentTasks || embedded) && <h2>{block.title}</h2>}
         {block.type === 'metrics' ? <MetricsDashboardPanel data={block.data} embedded={embedded} headingLevel={onlyMetrics ? 1 : 2} actions={liveActions && metricsActions ? metricsActions(view) : undefined} preferences={metricsPreferences ? {
           identity: metricsPreferences.identity && JSON.stringify([metricsPreferences.identity, block.id]), ready: metricsPreferences.ready,
           read: id => metricsPreferences.read(JSON.stringify([block.id, id])), write: (id, changes) => metricsPreferences.write(JSON.stringify([block.id, id]), changes),
         } : undefined} onDiscuss={liveActions && onDiscuss ? context => onDiscuss({ ...context, viewId: view.id, revision: view.revision, blockId: block.id }) : undefined} /> : block.type === 'note' ? <p className="view-note-text">{block.text}</p> : block.type === 'chart' ? <Chart block={block} /> : block.type === 'scaffold' ?
-          <ScaffoldEditor block={block} view={view} transport={editorTransport} receive={receive} cacheKey={cacheKey && `${cacheKey}:${block.id}`} /> :
+          <ScaffoldEditor block={block} view={view} transport={editorTransport} receive={receive} cacheKey={cacheKey && `${cacheKey}:${block.id}`} /> : block.type === 'current-tasks' ?
+          <CurrentTasksPanel key={view.id} data={block.data} shared={view.taskShared === true} shareUrl={liveActions && view.taskShared ? taskShareUrl : undefined} onReload={() => { setError(''); void load(); }} openSource={openTaskSource?.workspaceKey === block.data.workspaceKey ? openTaskSource?.open : undefined} localTaskLinks={localTaskLinks} /> :
           <ul className="view-tasks">{block.items.filter(task => filter === 'all' || task.owner === filter).map(task => <li key={task.id}>
             <label><input type="checkbox" aria-label={`Выбрать: ${task.title}`} disabled={view.canEdit !== true} checked={selected.has(task.id)} onChange={() => { if (view.canEdit === true) setSelected(previous => { const next = new Set(previous); next.has(task.id) ? next.delete(task.id) : next.add(task.id); return next; }); }} />
               <span><strong>{task.title}</strong><small>{task.owner} · {({ active: 'В работе', backlog: 'Отложено', done: 'Сделано' })[task.status]}</small><small className="view-source">{task.source.title}<br /><code>{task.source.ref}</code></small></span></label>
