@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { browserContract } from './account/browser-contract';
-import { minimumAutoRouterPiVersion, piAutoOverrideNames, piAutoRouterModel, piOpenRouterRpc, type PiOpenRouterInput, type PiOpenRouterView } from './pi-openrouter-contract';
+import { autoRouterTiers, minimumAutoRouterPiVersion, piAutoOverrideNames, piAutoRouterModel, piOpenRouterRpc, type PiOpenRouterInput, type PiOpenRouterView } from './pi-openrouter-contract';
 
 const overrideNames = new Set<string>(piAutoOverrideNames);
 const unavailable = 'Проверь, что основной компьютер BB подключён, и повтори настройку.';
@@ -81,9 +81,11 @@ export function registerPiOpenRouterSetup(bb: BbPluginApi, hostId: string | null
     const catalogQuery = { hostId: host.hostId, providerId: 'pi', preferCached: false,
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]) };
     const [check, catalogReady] = await Promise.all([
-      client.call('piOpenRouterVerify', { tier: setup.tier }, host).catch(() => 'failed' as const),
+      client.call('piOpenRouterVerify', {}, host).catch(() => 'failed' as const),
       bb.sdk.providers.models(catalogQuery)
-        .then(result => !result.modelLoadError && result.models.some(model => model.id === piAutoRouterModel), () => false)
+        .then(result => !result.modelLoadError && result.models.some(model => model.id === piAutoRouterModel
+          && model.supportedReasoningEfforts?.length === autoRouterTiers.length
+          && autoRouterTiers.every(level => model.supportedReasoningEfforts.some(option => option.reasoningEffort === level))), () => false)
         .catch(() => false),
     ]);
     return { state: 'saved', profile, check, catalogReady };

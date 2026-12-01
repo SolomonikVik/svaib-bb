@@ -24,13 +24,13 @@ export const userPreferencesSchema = z.object({
   startup: startupSchema,
   workspaceOrder: z.array(workspaceId).max(128).refine(ids => new Set(ids).size === ids.length, 'Вкладки не должны повторяться.'),
   showNextSteps: z.boolean(),
-  panels: z.object({ runtime: z.boolean(), kimi: z.boolean() }).strict(),
+  panels: z.object({ runtime: z.boolean(), kimi: z.boolean(), piOpenRouter: z.boolean() }).strict(),
   lastWorkspaceId: workspaceId.nullable(),
   metricViews: z.record(metricKey, metricViewSchema).refine(views => Object.keys(views).length <= 128),
 }).strict();
 export type UserPreferences = z.infer<typeof userPreferencesSchema>;
 export const defaultUserPreferences = (): UserPreferences => ({ startup: { kind: 'last' }, workspaceOrder: [], showNextSteps: true,
-  panels: { runtime: true, kimi: true }, lastWorkspaceId: null, metricViews: {} });
+  panels: { runtime: true, kimi: true, piOpenRouter: false }, lastWorkspaceId: null, metricViews: {} });
 export const preferencesViewSchema = z.object({ accountId: z.string().min(1).max(256).nullable(), revision: z.number().int().nonnegative(), preferences: userPreferencesSchema }).strict();
 export type PreferencesView = z.infer<typeof preferencesViewSchema>;
 export const preferencePatchSchema = z.object({

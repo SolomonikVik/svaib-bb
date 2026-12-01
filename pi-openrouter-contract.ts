@@ -11,17 +11,17 @@ export const minimumAutoRouterPiVersion = '1.5.1';
 export const autoRouterTiers = ['low', 'medium', 'high'] as const;
 export const autoRouterTierSchema = z.enum(autoRouterTiers);
 export type AutoRouterTier = z.infer<typeof autoRouterTierSchema>;
+// Pi falls back to Minimal from Off. BB's Pi picker does not expose Minimal,
+// so only Low, Medium and High appear there.
+export const autoRouterEffortMap = { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null } as const;
 
 const status = z.object({
   pi: z.enum(['missing', 'update', 'ready']),
   credential: z.enum(['missing', 'external', 'key']),
-  tier: autoRouterTierSchema.nullable(),
 }).strict();
 export type PiOpenRouterStatus = z.infer<typeof status>;
 
 export const piOpenRouterInput = z.object({
-  tier: autoRouterTierSchema,
-  makeDefault: z.boolean(),
   apiKey: z.string().regex(/^sk-or-v1-[a-zA-Z0-9_-]+$/).max(512).optional(),
   replaceKey: z.literal(true).optional(),
 }).strict().refine(value => !value.replaceKey || !!value.apiKey);
@@ -45,5 +45,5 @@ export const piOpenRouterRpc = defineRpcContract({
 export const piOpenRouterHostMethods = {
   piOpenRouterInspect: { input: z.object({ environmentCredential: z.boolean() }).strict(), output: status },
   piOpenRouterApply: { input: z.object({ setup: piOpenRouterInput, environmentCredential: z.boolean() }).strict(), output: status },
-  piOpenRouterVerify: { input: z.object({ tier: autoRouterTierSchema }).strict(), output: check },
+  piOpenRouterVerify: { input: z.object({}).strict(), output: check },
 };

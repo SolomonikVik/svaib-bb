@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import lockfile from 'proper-lockfile';
 import { discoverNativePi, nativePiDirectory, probeNativePiVersion, type NativePiOptions } from './kimi-pi-native';
-import { autoRouterModel, autoRouterTierSchema, minimumAutoRouterPiVersion, piAutoOverrideNames, piOpenRouterInput, piAutoRouterId, piAutoRouterModel } from './pi-openrouter-contract';
+import { autoRouterModel, autoRouterEffortMap, autoRouterTiers, autoRouterTierSchema, minimumAutoRouterPiVersion, piAutoOverrideNames, piOpenRouterInput, piAutoRouterId, piAutoRouterModel } from './pi-openrouter-contract';
 import type { AutoRouterTier, PiOpenRouterInput, PiOpenRouterStatus } from './pi-openrouter-contract';
 
 type Json = Record<string, unknown>;
@@ -16,6 +17,11 @@ export type PiOpenRouterOptions = Pick<NativePiOptions, 'agentDir' | 'env' | 're
 const problem = () => new Error('PI_AUTO_PROFILE');
 const routerPluginId = 'auto-router';
 const defaultBaseUrl = 'https://openrouter.ai/api/v1';
+// Pi exposes the picker via thinking levels. Its OpenRouter serializer would
+// also send reasoning, even with supportsReasoningEffort disabled, unless the
+// generic format is used for this particular model.
+const autoCompat = { thinkingFormat: 'openai', supportsReasoningEffort: false } as const;
+const owns = (object: Json, key: string) => Object.hasOwn(object, key);
 
 function directoryFor(options: PiOpenRouterOptions) {
   const env = options.env ?? process.env;
@@ -62,17 +68,49 @@ function router(models: Json) {
     || provider.models !== undefined && (!Array.isArray(provider.models) || provider.models.some(model => object(model).id === piAutoRouterId))) throw problem();
   const overrides = object(provider.modelOverrides), model = object(overrides[piAutoRouterId]);
   const sampling = object(model.samplingParams);
-  const off = object(object(model.samplingParamsByThinkingLevel).off);
+  const effort = object(model.thinkingLevelMap), compat = object(model.compat);
+  const byLevel = object(model.samplingParamsByThinkingLevel);
   // Do not silently displace a hand-configured transport or request routing.
   if ('model' in sampling && sampling.model !== autoRouterModel
     || ['reasoning', 'reasoning_effort'].some(key => key in sampling)
-    || ['model', 'reasoning', 'reasoning_effort', 'plugins'].some(key => key in off)) throw problem();
+    || Object.entries(autoRouterEffortMap).some(([key, value]) => owns(effort, key) && effort[key] !== value
+      && !(key === 'minimal' && effort[key] === null))
+    || Object.entries(autoCompat).some(([key, value]) => owns(compat, key) && compat[key] !== value)) throw problem();
   if (sampling.plugins !== undefined && !Array.isArray(sampling.plugins)) throw problem();
   const plugins = (sampling.plugins ?? []) as unknown[];
   const configured = plugins.map(object).filter(item => item.id === routerPluginId);
   if (configured.length > 1) throw problem();
   const tier = autoRouterTierSchema.safeParse(configured[0]?.cost_tier);
-  return { providers, provider, overrides, model, sampling, plugins, configured: configured[0], tier: tier.success ? tier.data : null };
+  if (configured[0] && owns(configured[0], 'cost_tier') && !tier.success) throw problem();
+  const fallback = tier.success ? tier.data : 'medium';
+  const pluginsFor = (cost_tier: AutoRouterTier) => {
+    const route = { ...configured[0], id: routerPluginId, cost_tier };
+    return configured.length ? plugins.map(item => object(item).id === routerPluginId ? route : item) : [...plugins, route];
+  };
+  for (const [level, value] of Object.entries(byLevel)) {
+    const params = object(value), parsed = autoRouterTierSchema.safeParse(level);
+    const route = parsed.success ? parsed.data : level === 'minimal' ? fallback : null;
+    if (['model', 'reasoning', 'reasoning_effort'].some(key => key in params)
+      || (owns(params, 'plugins') && (!route || !isDeepStrictEqual(params.plugins, pluginsFor(route))))) throw problem();
+  }
+  const next = { ...model, reasoning: true,
+    compat: { ...compat, ...autoCompat }, thinkingLevelMap: { ...effort, ...autoRouterEffortMap },
+    samplingParams: { ...sampling, model: autoRouterModel, plugins: pluginsFor(fallback) },
+    samplingParamsByThinkingLevel: { ...byLevel, minimal: { ...object(byLevel.minimal), plugins: pluginsFor(fallback) },
+      ...Object.fromEntries(autoRouterTiers.map(level =>
+      [level, { ...object(byLevel[level]), plugins: pluginsFor(level) }])) },
+  };
+  return { providers, provider, overrides, model, next };
+}
+
+/** Check the Auto-specific fields actually loaded by Pi, not just the advertised picker. */
+export function matchesAutoRouterModes(raw: unknown): boolean {
+  try {
+    const loaded = object(raw);
+    const { next } = router({ providers: { openrouter: { modelOverrides: { [piAutoRouterId]: loaded } } } });
+    return (['reasoning', 'compat', 'thinkingLevelMap', 'samplingParams', 'samplingParamsByThinkingLevel'] as const)
+      .every(key => isDeepStrictEqual(loaded[key], next[key]));
+  } catch { return false; }
 }
 
 function credential(auth: Json, provider: Json, options: PiOpenRouterOptions): PiOpenRouterStatus['credential'] {
@@ -114,7 +152,7 @@ export async function inspectPiOpenRouter(signal: AbortSignal, options: PiOpenRo
   const directory = directoryFor(options);
   const current = await profile(directory, options);
   const { pi } = await registration(directory, signal, options);
-  return { pi, credential: current.credential, tier: current.auto.tier };
+  return { pi, credential: current.credential };
 }
 
 export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortSignal, options: PiOpenRouterOptions = {}): Promise<PiOpenRouterStatus> {
@@ -148,16 +186,10 @@ export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortS
     if (setup.replaceKey && current.credential !== 'key') throw new Error('PI_AUTO_KEY');
     if (setup.apiKey && current.credential !== 'missing' && !setup.replaceKey) throw new Error('PI_AUTO_KEY_EXISTS');
     const { auto } = current;
-    const nextPlugin = { ...auto.configured, id: routerPluginId, cost_tier: setup.tier };
-    const plugins = auto.configured ? auto.plugins.map(item => object(item).id === routerPluginId ? nextPlugin : item) : [...auto.plugins, nextPlugin];
     const models = { ...current.models.data, providers: { ...auto.providers, openrouter: { ...auto.provider, modelOverrides: {
-      ...auto.overrides, [piAutoRouterId]: { ...auto.model, reasoning: false, samplingParams: { ...auto.sampling, model: autoRouterModel, plugins } },
+      ...auto.overrides, [piAutoRouterId]: auto.next,
     } } } };
     const settings = { ...current.settings.data };
-    if (setup.makeDefault) {
-      settings.defaultProvider = 'openrouter';
-      settings.defaultModel = piAutoRouterId;
-    }
     if (Array.isArray(settings.enabledModels) && settings.enabledModels.length && !settings.enabledModels.includes(piAutoRouterModel)) {
       settings.enabledModels = [...settings.enabledModels, piAutoRouterModel];
     }
@@ -174,21 +206,20 @@ export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortS
       await commit('auth', { ...current.auth.data, openrouter });
       access = 'key';
     }
-    // Do not switch new chats to Auto before its credential has been saved.
     await commit('settings', settings);
-    return { pi, credential: access, tier: setup.tier };
+    return { pi, credential: access };
   } finally {
     for (const release of releases.reverse()) await release().catch(() => {});
   }
 }
 
 /** Only the model configuration, with credentials redacted, reaches the offline resolver. */
-export async function readPiOpenRouterCheck(tier: AutoRouterTier, signal: AbortSignal, options: PiOpenRouterOptions = {}) {
+export async function readPiOpenRouterCheck(signal: AbortSignal, options: PiOpenRouterOptions = {}) {
   const directory = directoryFor(options);
   await regular(directory, true);
   const models = await snapshot(join(directory, 'models.json'));
   const auto = router(models.data);
-  if (!models.raw || auto.tier !== tier || auto.model.reasoning !== false || auto.sampling.model !== autoRouterModel) return null;
+  if (!models.raw || !matchesAutoRouterModes(auto.model)) return null;
   const { launch, pi } = await registration(directory, signal, options);
   if (!launch || pi !== 'ready') throw new Error('PI_AUTO_VERSION');
   // Retain the structure Pi validates, including malformed entries, without

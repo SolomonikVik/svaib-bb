@@ -42,7 +42,8 @@ export function UserSettings({ accountId, verified, workspaces }: { accountId: s
       <div className="svaib-user-setting-group"><h3>Временные панели в кабинете</h3>
         <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.runtime} onChange={event => save({ panels: { runtime: event.currentTarget.checked } })} />Подготовка компьютера</label>
         <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.kimi} onChange={event => save({ panels: { kimi: event.currentTarget.checked } })} />Настройка Kimi</label>
-        <p className="svaib-account-note">Включённые панели появляются только при необходимости. Из настроек плагина их можно открыть всегда.</p>
+        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.piOpenRouter} onChange={event => save({ panels: { piOpenRouter: event.currentTarget.checked } })} />Настройка Pi + OpenRouter Auto</label>
+        <p className="svaib-account-note">В настройках плагина эти инструменты доступны независимо от галок.</p>
       </div>
     </fieldset>
     {context?.error && <p role="alert" className="svaib-account-error">{context.error}</p>}

@@ -109,7 +109,7 @@ export default experimental_defineHostEntry({ contract: browserContract, experim
   piOpenRouterApply({ setup, environmentCredential }, context) {
     return applyPiOpenRouter(setup, context.signal, { environmentCredential });
   },
-  piOpenRouterVerify({ tier }, context) { return verifyPiOpenRouter(context.experimental_paths.tempDir, tier, context.signal); },
+  piOpenRouterVerify(_, context) { return verifyPiOpenRouter(context.experimental_paths.tempDir, context.signal); },
   async kimiPiNativePrepare({ apiKey, replaceKey, diagnosticId }, context) {
     const log = kimiDiagnostics(diagnosticId ?? randomUUID(), 'host', event => context.experimental_emitSignal('kimiDiagnostic', event));
     const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-pi-native', context.signal);

@@ -88,11 +88,14 @@ function relevantActions(workspace: Workspace, aspect: WorkspaceAspect | undefin
     return true;
   });
 }
-function ContextTools({ workspace, aspect, aspectId, item, onSource, onAction }: ViewProps & { aspect?: WorkspaceAspect; aspectId: AspectId; item?: AspectItem }) {
+function ContextTools({ workspace, accountId, aspect, aspectId, item, onSource, onAction }: ViewProps & { aspect?: WorkspaceAspect; aspectId: AspectId; item?: AspectItem }) {
   const ids = item ? item.sourceIds : aspect?.sourceIds ?? [];
   const sources = workspace.sources.filter(source => ids.includes(source.id));
   const actions = relevantActions(workspace, aspect, aspectId, item);
   return <aside className="svb-context-tools" aria-label="Работа с выбранным контекстом">
+    {aspectId === 'projects' && !item && workspace.companyId && accountId && <div className="svb-context-entry">
+      <WorkspaceViewButton key={JSON.stringify([accountId, workspace.id])} workspaceId={workspace.id} accountId={accountId} />
+    </div>}
     <section><h2><span className="svb-partner-dot" aria-hidden="true" />С агентом</h2><ActionList actions={actions} onAction={action => onAction(action, { aspectId, ...(item ? { itemId: item.id } : {}) })} /></section>
     <section><h2>Документы</h2><DocumentList sources={sources} onSource={onSource} /></section>
   </aside>;
@@ -154,9 +157,7 @@ export function AspectPage(props: ViewProps & { aspectId: AspectId }) {
   const refreshAction = workspace.actions.find(action => action.effect === 'metrics-refresh');
   const serverMetrics = aspectId === 'metrics' && !!workspace.companyId && !!props.accountId;
   return <section className="svb-depth-page"><Breadcrumb onNavigate={onNavigate} aspectId={aspectId} />
-    {!serverMetrics && <header className="svb-depth-heading"><span className={`svb-aspect-badge svb-aspect--${aspectId}`}><AspectIcon id={aspectId} /></span><div><h1>{meta.title}</h1><p>{aspect?.summary || meta.hint}</p></div>
-      {aspectId === 'projects' && workspace.companyId && props.accountId && <WorkspaceViewButton key={`${props.accountId}:${workspace.id}`} workspaceId={workspace.id} accountId={props.accountId} />}
-    </header>}
+    {!serverMetrics && <header className="svb-depth-heading"><span className={`svb-aspect-badge svb-aspect--${aspectId}`}><AspectIcon id={aspectId} /></span><div><h1>{meta.title}</h1><p>{aspect?.summary || meta.hint}</p></div></header>}
     <nav className="svb-aspect-switcher" aria-label="Ракурсы управления">{ASPECTS.map(a => <button key={a.id} aria-current={a.id === aspectId ? 'page' : undefined} onClick={() => onNavigate({ kind: 'aspect', aspectId: a.id })}>{a.title}</button>)}</nav>
     <div className="svb-depth-layout"><main className="svb-depth-content">{!serverMetrics && <div className="svb-content-heading"><h2>{meta.content}</h2><span>Снимок · {dateLabel((aspectId === 'metrics' && workspace.metricsDashboard?.preparedAt) || aspect?.snapshotAt || workspace.snapshotAt)}</span></div>}
       {serverMetrics && <MetricsView key={`${props.accountId}:${workspace.id}`} workspaceId={workspace.id} accountId={props.accountId!} />}

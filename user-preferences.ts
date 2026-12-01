@@ -3,7 +3,10 @@ import type { AccountView } from './account/contracts';
 import { defaultUserPreferences, preferencesUpdateSchema, userPreferencesSchema, USER_PREFERENCES_BYTE_BUDGET, type PreferencesView } from './user-preferences-contract';
 import { z } from 'zod';
 
-const storedSchema = z.object({ schema: z.literal(1), revision: z.number().int().nonnegative(), preferences: userPreferencesSchema }).strict();
+const storedPreferencesSchema = userPreferencesSchema.extend({
+  panels: userPreferencesSchema.shape.panels.extend({ piOpenRouter: z.boolean().default(false) }),
+});
+const storedSchema = z.object({ schema: z.literal(1), revision: z.number().int().nonnegative(), preferences: storedPreferencesSchema }).strict();
 type AccountPort = { account: { view(): Promise<AccountView> }; epoch(): number };
 
 /** Personal display choices. Neither workspace IDs nor these values authorize access. */

@@ -24,5 +24,8 @@ export function PersonalKimiSetup({ settings = false, accountId }: { settings?: 
     } : undefined} />;
 }
 export function PersonalModelSetup(props: { settings?: boolean; accountId?: string | null }) {
-  return <><PersonalKimiSetup {...props} /><PiOpenRouterSetup /></>;
+  const snapshot = useUserPreferences()?.snapshot;
+  const owner = props.accountId === undefined ? snapshot?.accountId : props.accountId;
+  const showInCabinet = owner && snapshot?.accountId === owner && snapshot.preferences.panels.piOpenRouter;
+  return <><PersonalKimiSetup {...props} />{(props.settings || showInCabinet) && <PiOpenRouterSetup key={props.settings ? 'settings' : owner} />}</>;
 }
