@@ -22,6 +22,7 @@ import { companyWorkspaceRpc, createCompanyWorkspaces, isCompanyWorkspace, match
 import { userPreferencesRpc } from './user-preferences-contract';
 import { createUserPreferences } from './user-preferences';
 import { openRouterImageTools, openRouterMediaSettings, registerOpenRouterMedia } from './openrouter-media';
+import { pluginAutoUpdateSettings, registerPluginAutoUpdate } from './plugin-auto-update';
 
 const actionInput = z.object({ workspaceId: idSchema, actionId: idSchema, aspectId: aspectIdSchema.optional(), itemId: idSchema.optional() }).strict();
 const actionMetadata = actionInput.extend({ schema: z.literal(1) }).strict();
@@ -157,12 +158,14 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   await migrateSimplifiedWorkplace(bb).catch(() => bb.log.warn('Не завершена очистка прежнего служебного состояния подключения. Повтор при следующем запуске.'));
   const settings = bb.settings.define({
     autoUpdateHarness: { type: 'boolean', label: 'Автоматически обновлять Harness из BB', default: true },
+    ...pluginAutoUpdateSettings,
     autoTrustCodexHooks: { type: 'boolean', label: 'Автоматически принимать хуки svaib в Codex', default: true },
     configPath: { type: 'string', label: 'Локальное описание пространств (абсолютный путь на BB-сервере)', default: '' },
     productionOAuthSession: { type: 'string', label: 'Подключение svaib (служебное, не редактировать)', secret: true },
     ...openRouterMediaSettings,
   });
   const initialSettings = await settings.get();
+  registerPluginAutoUpdate(bb, () => settings.get());
   let imageTools = openRouterImageTools(initialSettings);
   const media = registerOpenRouterMedia(bb, () => settings.get());
   settings.onChange((next, prev) => {

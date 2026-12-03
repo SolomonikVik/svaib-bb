@@ -6,6 +6,7 @@ export const autoRouterModel = 'openrouter/auto';
 // short ID there, and pass the canonical ID only in the OpenRouter request.
 export const piAutoRouterId = 'auto';
 export const piAutoRouterModel = `openrouter/${piAutoRouterId}`;
+export const isPiOpenRouterModel = (id: string) => id.toLowerCase().startsWith('openrouter/');
 export const piAutoOverrideNames = ['PI_CODING_AGENT_DIR', 'BB_PI_BRIDGE_ARGS', 'BB_PI_BRIDGE_COMMAND'] as const;
 export const minimumAutoRouterPiVersion = '1.5.1';
 export const autoRouterTiers = ['low', 'medium', 'high'] as const;
@@ -44,6 +45,7 @@ export const piOpenRouterRpc = defineRpcContract({
 });
 export const piOpenRouterHostMethods = {
   piOpenRouterInspect: { input: z.object({ environmentCredential: z.boolean() }).strict(), output: status },
-  piOpenRouterApply: { input: z.object({ setup: piOpenRouterInput, environmentCredential: z.boolean() }).strict(), output: status },
+  piOpenRouterApply: { input: z.object({ setup: piOpenRouterInput, environmentCredential: z.boolean(),
+    credentialNames: z.array(z.string()) }).strict(), output: status },
   piOpenRouterVerify: { input: z.object({}).strict(), output: check },
 };

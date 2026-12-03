@@ -103,7 +103,7 @@ jobs:
         env:
           BB_VERSION: ${{ matrix.bb }}
         run: npm install --prefix bb-tool "bb-app@$BB_VERSION" --no-audit --no-fund
-      - name: Prepare target manifest
+      - name: Prepare target manifest with engine ranges from the tag policy
         run: python3 tooling/scripts/npm_release.py prepare --root plugin --tag "$RELEASE_TAG" --target "$TARGET"
       - name: Resolve the exact SDK pin in the build copy of the lockfile
         if: matrix.matrix
@@ -119,7 +119,7 @@ jobs:
         run: |
           mkdir -p ../artifacts
           npm pack --ignore-scripts --pack-destination ../artifacts
-      - name: Smoke-test native npm install, update and restart without rebuilding
+      - name: Verify variant selection, install, update and restart without esbuild
         if: matrix.matrix
         shell: bash
         env:

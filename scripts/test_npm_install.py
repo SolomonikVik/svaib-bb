@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from npm_release import NAME
+from npm_release import NAME, variant_engines
 
 PREVIOUS = "0.0.0"  # Test registry only, never exported or uploaded.
 
@@ -59,6 +59,7 @@ def smoke(tool, archive, entries, version, npm_cache):
             for name in ("app.js", "app.css", "server.js", "host.js")
         }
     assert manifest["version"] == version
+    assert manifest["engines"] == variant_engines(target), manifest["engines"]
     build_attempts = []
     previous_name = f"{NAME}-{PREVIOUS}.tgz"
     previous_bundles = {name: body + b"\n/* smoke predecessor */\n" for name, body in expected.items()}
@@ -103,7 +104,7 @@ def smoke(tool, archive, entries, version, npm_cache):
             v = item["version"]
             versions[v] = {
                 "name": NAME, "version": v,
-                "engines": {"bb": item["bb"], "bbPluginSdk": item["sdk"]},
+                "engines": variant_engines(item),
                 "dist": {"tarball": f"{registry}/{NAME}-{v}.tgz"},
             }
         def metadata(v, filename, body):

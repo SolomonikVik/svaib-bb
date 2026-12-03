@@ -61,7 +61,7 @@ export function PiOpenRouterSetup() {
     {!profile && !working && !pending && <button className="svb-primary-button" type="button" onClick={() => { void refresh(); }}>Повторить</button>}
     {view?.state === 'saved' && <>
       <p role={view.check === 'loaded' ? 'status' : 'alert'}>{checkMessages[view.check]}</p>
-      {!view.catalogReady && <p>BB пока не видит Auto (OpenRouter) со всеми режимами. Если их нет при выборе модели, повтори настройку.</p>}
+      {!view.catalogReady && <p>В штатном профиле Pi должен остаться один Auto с уровнями Low, Medium и High. Если BB показывает старый список, перезапусти BB на компьютере с Pi. Настройки отдельных проектов и модели, добавленные вручную в BB, мастер не меняет.</p>}
     </>}
     {profile && <form onSubmit={event => {
       event.preventDefault();

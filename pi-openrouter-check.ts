@@ -1,13 +1,10 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { experimental_spawnPortableProcess as spawnPortable, experimental_killPortableProcess as killPortable } from '@get-bb/plugin-sdk/provider-bridge';
-import type { NativePiRegistration } from './kimi-pi-contract';
 import { piAutoRouterId, piAutoRouterModel, type PiOpenRouterCheck } from './pi-openrouter-contract';
 import { matchesAutoRouterModes, readPiOpenRouterCheck, type PiOpenRouterOptions } from './pi-openrouter-profile';
+import { isPiProbeObject as isObject, piProbeCredential, runPiProbe } from './pi-openrouter-probe';
 
 const stateId = 'svaib-auto-state';
-const platformVariables = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT']);
-const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 export function piLoadedAutoModes(line: string): boolean | undefined {
   let event: unknown;
@@ -18,60 +15,6 @@ export function piLoadedAutoModes(line: string): boolean | undefined {
     && model.api === 'openai-completions' && matchesAutoRouterModes(model);
 }
 
-/** Run only get_state. This process never receives a prompt or any real credentials. */
-async function inspectLoadedModel(pi: NativePiRegistration, cwd: string, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => platformVariables.has(key.toUpperCase())));
-  return new Promise<boolean | null>(resolve => {
-    const child = spawnPortable({ command: pi.command, args: [...pi.args, '--mode', 'rpc', '--no-session', '--no-extensions',
-      '--no-skills', '--no-prompt-templates', '--no-context-files', '--no-tools', '--model', piAutoRouterModel, '--thinking', 'medium'],
-    cwd, env: { ...env, HOME: cwd, USERPROFILE: cwd, TEMP: cwd, TMP: cwd, TMPDIR: cwd, PI_CODING_AGENT_DIR: cwd, PI_OFFLINE: '1' },
-    detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
-    let result: boolean | null = null, buffer = '', total = 0, stopping = false, settled = false;
-    let cleanup: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer); clearTimeout(cleanup); signal.removeEventListener('abort', stop);
-      resolve(result);
-    };
-    const stop = () => {
-      if (settled || stopping) return;
-      stopping = true;
-      child.stdin?.destroy();
-      try {
-        if (process.platform !== 'win32' && child.pid) {
-          try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-        } else killPortable(child, 'SIGKILL');
-      } catch { /* Bounded close below. */ }
-      cleanup = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); child.unref(); finish(); }, 750);
-    };
-    const timer = setTimeout(stop, 10_000);
-    child.stderr?.on('data', () => {}); // Do not log model metadata or configuration errors.
-    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
-      if (stopping) return;
-      total += chunk.length;
-      if (total > 128 * 1024) { stop(); return; }
-      buffer += chunk;
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        const parsed = piLoadedAutoModes(line);
-        if (parsed === undefined) continue;
-        result = parsed;
-        stop();
-        break;
-      }
-    });
-    child.once('error', finish);
-    child.once('close', finish);
-    child.stdin?.on('error', stop);
-    signal.addEventListener('abort', stop, { once: true });
-    if (signal.aborted) stop();
-    else child.stdin?.write(JSON.stringify({ id: stateId, type: 'get_state' }) + '\n');
-  });
-}
-
 /** Verify the saved route locally. OpenRouter access is checked in a real user chat. */
 export async function verifyPiOpenRouter(tempDir: string, signal: AbortSignal, options: PiOpenRouterOptions = {}): Promise<PiOpenRouterCheck> {
   const check = await readPiOpenRouterCheck(signal, options);
@@ -80,9 +23,12 @@ export async function verifyPiOpenRouter(tempDir: string, signal: AbortSignal, o
   const cwd = await mkdtemp(join(tempDir, 'pi-auto-check-'));
   try {
     await writeFile(join(cwd, 'models.json'), check.models, { mode: 0o600, flag: 'wx' });
-    await writeFile(join(cwd, 'auth.json'), JSON.stringify({ openrouter: { type: 'api_key', key: 'svaib-offline-probe' } }),
+    await writeFile(join(cwd, 'auth.json'), JSON.stringify({ openrouter: { type: 'api_key', key: piProbeCredential } }),
       { mode: 0o600, flag: 'wx' });
-    const loaded = await inspectLoadedModel(check.launch, cwd, signal);
+    const loaded = await runPiProbe(check.launch, cwd, signal, {
+      args: ['--model', piAutoRouterModel, '--thinking', 'medium'],
+      request: { id: stateId, type: 'get_state' }, read: piLoadedAutoModes,
+    });
     signal.throwIfAborted();
     if (loaded === null) return 'failed';
     return loaded ? 'loaded' : 'configuration';

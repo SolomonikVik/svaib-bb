@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { browserContract } from './account/browser-contract';
-import { autoRouterTiers, minimumAutoRouterPiVersion, piAutoOverrideNames, piAutoRouterModel, piOpenRouterRpc, type PiOpenRouterInput, type PiOpenRouterView } from './pi-openrouter-contract';
+import { autoRouterTiers, isPiOpenRouterModel, minimumAutoRouterPiVersion, piAutoOverrideNames, piAutoRouterModel, piOpenRouterRpc, type PiOpenRouterInput, type PiOpenRouterView } from './pi-openrouter-contract';
 
 const overrideNames = new Set<string>(piAutoOverrideNames);
 const unavailable = 'Проверь, что основной компьютер BB подключён, и повтори настройку.';
@@ -26,6 +26,7 @@ function describe(error: unknown) {
     case 'PI_AUTO_KEY_EXISTS': return 'В профиле Pi уже настроен доступ к OpenRouter. Введённый ключ не сохранён. Обнови статус карточки.';
     case 'PI_AUTO_LINK': return 'Профиль Pi или один из его файлов находится по символической ссылке. Мастер не меняет такой профиль. Настрой Auto Router напрямую в Pi.';
     case 'PI_AUTO_PROFILE': return 'В настройках профиля Pi есть некорректные или несовместимые параметры. Проверь профиль и повтори.';
+    case 'PI_AUTO_CATALOG': return 'Не удалось проверить модели в профиле Pi. Настройки OpenRouter не изменены.';
     default: return 'Не удалось выполнить настройку на основном компьютере BB. Проверь подключение к нему и повтори.';
   }
 }
@@ -45,7 +46,11 @@ export function registerPiOpenRouterSetup(bb: BbPluginApi, hostId: string | null
     if (!hostId || (await bb.sdk.system.config()).primaryHostId !== hostId) throw new Error('PI_AUTO_HOST');
     const vars = (await bb.sdk.system.machineEnvironment()).variables;
     if (vars.some(variable => overrideNames.has(variable.name))) throw new Error('PI_AUTO_OVERRIDE');
-    return { environmentCredential: vars.some(variable => variable.name === 'OPENROUTER_API_KEY') };
+    const credentialNames = vars.map(variable => variable.name);
+    return { environmentCredential: credentialNames.includes('OPENROUTER_API_KEY'), credentialNames };
+  }
+  async function inspectProfile(host: ReturnType<typeof target>, { environmentCredential }: Awaited<ReturnType<typeof preferences>>) {
+    return client.call('piOpenRouterInspect', { environmentCredential }, host);
   }
   async function status(operationId?: string): Promise<PiOpenRouterView> {
     if (operationId) {
@@ -53,13 +58,13 @@ export function registerPiOpenRouterSetup(bb: BbPluginApi, hostId: string | null
       return outcomes.get(operationId) ?? blocked('Статус этой настройки больше недоступен. Обнови профиль перед повтором.');
     }
     if (job) return working(job.id);
-    try { return { state: 'ready', profile: await client.call('piOpenRouterInspect', await preferences(), target()) }; }
+    try { return { state: 'ready', profile: await inspectProfile(target(), await preferences()) }; }
     catch (error) { return blocked(describe(error)); }
   }
   async function run(setup: PiOpenRouterInput): Promise<PiOpenRouterView> {
     const host = target();
     let options = await preferences();
-    let profile = await client.call('piOpenRouterInspect', options, host);
+    let profile = await inspectProfile(host, options);
     if (profile.pi !== 'ready') {
       if (typeof bb.sdk.hosts.installProviderCli !== 'function') throw new Error('PI_AUTO_INSTALLER');
       if (profile.pi === 'missing') await client.call('kimiPiNativePrerequisites', {}, { ...host, timeoutMs: 35 * 60_000 });
@@ -69,7 +74,7 @@ export function registerPiOpenRouterSetup(bb: BbPluginApi, hostId: string | null
       const deadline = Date.now() + 60_000;
       while (!abort.signal.aborted && Date.now() < deadline) {
         options = await preferences();
-        profile = await client.call('piOpenRouterInspect', options, host);
+        profile = await inspectProfile(host, options);
         if (profile.pi === 'ready') break;
         await wait(1000, abort.signal);
       }
@@ -82,11 +87,13 @@ export function registerPiOpenRouterSetup(bb: BbPluginApi, hostId: string | null
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]) };
     const [check, catalogReady] = await Promise.all([
       client.call('piOpenRouterVerify', {}, host).catch(() => 'failed' as const),
-      bb.sdk.providers.models(catalogQuery)
-        .then(result => !result.modelLoadError && result.models.some(model => model.id === piAutoRouterModel
-          && model.supportedReasoningEfforts?.length === autoRouterTiers.length
-          && autoRouterTiers.every(level => model.supportedReasoningEfforts.some(option => option.reasoningEffort === level))), () => false)
-        .catch(() => false),
+      bb.sdk.providers.models(catalogQuery).then(result => {
+        const openRouter = result.models.filter(model => isPiOpenRouterModel(model.id));
+        const [auto] = openRouter;
+        return !result.modelLoadError && openRouter.length === 1 && auto?.id === piAutoRouterModel
+          && auto.supportedReasoningEfforts?.length === autoRouterTiers.length
+          && autoRouterTiers.every(level => auto.supportedReasoningEfforts.some(option => option.reasoningEffort === level));
+      }).catch(() => false),
     ]);
     return { state: 'saved', profile, check, catalogReady };
   }

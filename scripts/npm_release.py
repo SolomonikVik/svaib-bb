@@ -52,8 +52,10 @@ def version_key(version):
     return tuple(map(int, version.split(".")))
 
 
-def release_plan(tag, package, report, matrix_enabled):
+def release_plan(tag, package, report, matrix_enabled, *, engine_ranges=None):
     validate_identity(package, tag)
+    if engine_ranges not in (None, "minimums") or (engine_ranges and not matrix_enabled):
+        raise ValueError("Invalid npm engine range policy")
     if not matrix_enabled:
         return [{"bb": BUILD_BB_VERSION, "sdk": BUILD_SDK_VERSION, "version": tag[1:], "matrix": False}]
     targets = report["targets"]
@@ -66,8 +68,21 @@ def release_plan(tag, package, report, matrix_enabled):
     for offset, target in enumerate(sorted(targets, key=lambda t: version_key(t["bb"]))):
         version_key(target["sdk"])
         entries.append({"bb": target["bb"], "sdk": target["sdk"],
-                        "version": f"{major}.{minor}.{patch + offset}", "matrix": True})
+                        "version": f"{major}.{minor}.{patch + offset}", "matrix": True,
+                        **({"engineRanges": engine_ranges} if engine_ranges else {})})
     return entries
+
+
+def variant_engines(target):
+    bb, sdk = target["bb"], target["sdk"]
+    version_key(bb)
+    sdk_major, _, _ = version_key(sdk)
+    mode = target.get("engineRanges")
+    if mode is None:  # Tags published before the minimums policy.
+        return {"bb": bb, "bbPluginSdk": sdk}
+    if mode != "minimums":
+        raise ValueError("Invalid npm engine range policy")
+    return {"bb": f">={bb}", "bbPluginSdk": f">={sdk} <{sdk_major + 1}.0.0"}
 
 
 def check_tag_reservations(repo, tag, matrix):
@@ -115,12 +130,11 @@ def prepare(root, tag, target=None):
         if name != LOCAL_DEPENDENCY and not re.fullmatch(r"[0-9^~*<>=| .xX-]+", value):
             raise ValueError("Only registry version dependencies are allowed: " + name)
     if target and target["matrix"]:
-        for field in ("bb", "sdk", "version"):
-            version_key(target[field])
+        version_key(target["version"])
         if SDK_PACKAGE not in dependencies:
             raise ValueError("Expected a production dependency on the plugin SDK")
         package["version"] = target["version"]
-        package["engines"] = {"bb": target["bb"], "bbPluginSdk": target["sdk"]}
+        package["engines"] = variant_engines(target)
         dependencies[SDK_PACKAGE] = target["sdk"]
     package.pop("private", None)
     package["description"] = package["bb"]["description"]
@@ -184,7 +198,7 @@ def verify(root, tag, target=None):
     is_matrix = target and target["matrix"]
     version = target["version"] if is_matrix else tag[1:]
     validate_identity(package, "v" + version)
-    if is_matrix and (package.get("engines") != {"bb": target["bb"], "bbPluginSdk": target["sdk"]}
+    if is_matrix and (package.get("engines") != variant_engines(target)
                       or package.get("dependencies", {}).get(SDK_PACKAGE) != target["sdk"]
                       or not {"server", "app", "host"} <= package["bb"].keys()):
         raise ValueError("Package constraints, SDK dependency or declared entries do not match the target")
@@ -356,9 +370,11 @@ def main():
     if args.action == "check-oidc":
         check_oidc()
     elif args.action == "plan":
-        policy = args.root / "bb-compatibility.json"
-        enabled = policy.is_file() and read_json(policy).get("npmMatrix") is True
-        plan = release_plan(args.tag, read_json(args.root / "package.json"), read_json(args.report), enabled)
+        policy_path = args.root / "bb-compatibility.json"
+        policy = read_json(policy_path) if policy_path.is_file() else {}
+        enabled = policy.get("npmMatrix") is True
+        plan = release_plan(args.tag, read_json(args.root / "package.json"), read_json(args.report), enabled,
+                            engine_ranges=policy.get("npmEngineRanges"))
         check_tag_reservations(args.root, args.tag, enabled)
         print(json.dumps(plan, separators=(",", ":")))
     elif args.action == "publish-set":

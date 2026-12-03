@@ -74,6 +74,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([(x["bb"], x["sdk"], x["version"]) for x in plan], [
             ("0.48.1", "0.6.104", "0.5.5"), ("0.49.0", "0.6.132", "0.5.6"),
             ("0.50.1", "0.6.157", "0.5.7")])
+        self.assertTrue(all("engineRanges" not in target for target in plan))
+        forward = release.release_plan("v0.5.5", self.package, report, True, engine_ranges="minimums")
+        self.assertEqual(forward, [{**target, "engineRanges": "minimums"} for target in plan])
+        self.assertEqual([release.variant_engines(target) for target in forward], [
+            {"bb": ">=0.48.1", "bbPluginSdk": ">=0.6.104 <1.0.0"},
+            {"bb": ">=0.49.0", "bbPluginSdk": ">=0.6.132 <1.0.0"},
+            {"bb": ">=0.50.1", "bbPluginSdk": ">=0.6.157 <1.0.0"},
+        ])
+        for enabled, mode in ((True, "unknown"), (False, "minimums")):
+            with self.assertRaisesRegex(ValueError, "engine range policy"):
+                release.release_plan("v0.5.5", self.package, report, enabled, engine_ranges=mode)
         self.assertFalse(release.release_plan("v0.5.5", self.package, report, False)[0]["matrix"])
         for damage in ({"status": "fail"}, {"pluginVersion": "0.5.4"}, {"targets": []},
                        {"targets": targets + [{"bb": "0.49.1", "sdk": "0.6.140"}]}):
@@ -115,6 +126,25 @@ class ReleaseTests(unittest.TestCase):
         release.write_json(self.root / "package.json", package)
         with self.assertRaisesRegex(ValueError, "constraints"):
             release.verify(self.root, "v0.5.5", target)
+
+        # Future BB eligibility must not loosen any of the build SDK checks.
+        release.write_json(self.root / "package.json", self.package)
+        forward = {**target, "engineRanges": "minimums"}
+        release.prepare(self.root, "v0.5.5", forward)
+        package = release.read_json(self.root / "package.json")
+        self.assertEqual(package["engines"], {"bb": ">=0.50.1", "bbPluginSdk": ">=0.6.157 <1.0.0"})
+        self.assertEqual(package["dependencies"][release.SDK_PACKAGE], "0.6.157")
+        self.assertEqual(release.verify(self.root, "v0.5.5", forward)["version"], "0.5.7")
+        meta_path = dist / "server.meta.json"
+        meta = release.read_json(meta_path)
+        release.write_json(meta_path, {**meta, "sdkVersion": "0.6.216"})
+        with self.assertRaisesRegex(ValueError, "supported build target"):
+            release.verify(self.root, "v0.5.5", forward)
+        release.write_json(meta_path, meta)
+        package["engines"]["bb"] = "0.50.1"
+        release.write_json(self.root / "package.json", package)
+        with self.assertRaisesRegex(ValueError, "constraints"):
+            release.verify(self.root, "v0.5.5", forward)
 
     def test_tag_reservation_keeps_empty_slots_and_rejects_future_tag_collisions(self):
         def git(*args):

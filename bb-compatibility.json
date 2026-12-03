@@ -3,5 +3,6 @@
   "minorLines": 3,
   "baseline": "0.48.1",
   "appliesFromPlugin": "0.5.8",
-  "npmMatrix": true
+  "npmMatrix": true,
+  "npmEngineRanges": "minimums"
 }
