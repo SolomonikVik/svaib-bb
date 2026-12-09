@@ -135,7 +135,9 @@ async function state(ownerRoot: string, directory: string, env: NodeJS.ProcessEn
   const models: unknown = modelsRaw === null ? {} : JSON.parse(modelsRaw.toString('utf8').replace(/^\uFEFF/, ''));
   if (!record(models)) throw problem('PI_NATIVE_PROFILE_BLOCKED');
   const provider = kimiModels(models);
-  if ((owned || provider?.baseUrl !== undefined) && provider?.baseUrl !== KIMI_PI_BASE_URL) throw problem('PI_NATIVE_PROFILE_BLOCKED');
+  // With no override Pi uses its built-in Kimi provider, including for a key
+  // originally saved by the wizard. The marker tracks the credential only.
+  if (provider?.baseUrl !== undefined && provider.baseUrl !== KIMI_PI_BASE_URL) throw problem('PI_NATIVE_PROFILE_BLOCKED');
   const externalKey = !!env.KIMI_API_KEY || provider?.apiKey !== undefined;
   const settingsPath = join(directory, 'settings.json');
   const settingsRaw = await regular(settingsPath) ? await readFile(settingsPath) : null;
@@ -233,7 +235,7 @@ export async function prepareNativeKimiPi(ownerRoot: string, apiKey: string, sig
     const nextHash = hash(nextCredential);
     const owner: Owner = { schema: 1, agentDir: directory, credentialHash: current.fingerprint, pendingHash: nextHash };
     await atomicJson(nativePiOwnerPath(ownerRoot, directory), owner);
-    if (current.provider?.baseUrl !== KIMI_PI_BASE_URL) {
+    if (!options.replaceKey && current.provider?.baseUrl !== KIMI_PI_BASE_URL) {
       await options.beforeWrite?.('models'); check();
       // Detect a manual editor that ignored the cooperative lock before publication.
       await checkModelsSnapshot(modelsPath, current.modelsRaw);
