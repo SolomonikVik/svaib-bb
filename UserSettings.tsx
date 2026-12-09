@@ -39,11 +39,10 @@ export function UserSettings({ accountId, verified, workspaces }: { accountId: s
       <div className="svaib-user-setting-group"><label className="svaib-account-toggle"><input type="checkbox" checked={preferences.showNextSteps} onChange={event => save({ showNextSteps: event.currentTarget.checked })} />Показывать следующие шаги освоения</label>
         <p className="svaib-account-note svaib-toggle-note">После завершения начальной подготовки. Пройденные этапы сохраняются.</p>
       </div>
-      <div className="svaib-user-setting-group"><h3>Временные панели в кабинете</h3>
-        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.runtime} onChange={event => save({ panels: { runtime: event.currentTarget.checked } })} />Подготовка компьютера</label>
-        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.kimi} onChange={event => save({ panels: { kimi: event.currentTarget.checked } })} />Настройка Kimi</label>
-        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.piOpenRouter} onChange={event => save({ panels: { piOpenRouter: event.currentTarget.checked } })} />Настройка Pi + OpenRouter Auto</label>
-        <p className="svaib-account-note">В настройках плагина эти инструменты доступны независимо от галок.</p>
+      <div className="svaib-user-setting-group"><h3>Техническая настройка</h3>
+        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.runtime || preferences.panels.kimi || preferences.panels.piOpenRouter}
+          onChange={event => { const visible = event.currentTarget.checked; save({ panels: { runtime: visible, kimi: visible, piOpenRouter: visible } }); }} />Показывать «Настроить агента» в кабинете</label>
+        <p className="svaib-account-note">В настройках плагина «Настроить агента» доступно всегда.</p>
       </div>
     </fieldset>
     {context?.error && <p role="alert" className="svaib-account-error">{context.error}</p>}

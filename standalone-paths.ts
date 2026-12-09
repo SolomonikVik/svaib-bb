@@ -3,12 +3,11 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { ADAPTER, privateDirectory, repairProvision, validateProvision } from './scripts/setup-kimi-cc.mjs';
-import { rebaseManagedKimiPi, validateManagedKimiPi } from './kimi-pi-host';
-import { rebaseClaudeProfile, rebasePiSources } from './legacy-source-relocation';
+import { rebaseClaudeProfile } from './legacy-source-relocation';
 
 /** User-owned state outlives the BB package and host-data directory. */
 export const standaloneRoot = (home = homedir()) => join(home, '.svaib', 'workplace');
-type Component = 'kimi-cc' | 'kimi-pi' | 'kimi-pi-native' | 'runtime-preparation';
+type Component = 'kimi-cc' | 'kimi-pi-native' | 'runtime-preparation';
 async function exists(path: string) {
   try { const info = await lstat(path); if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('Папка рабочего места изменена. Файлы сохранены.'); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
@@ -40,6 +39,12 @@ async function ownedBase(home: string) {
   await privateDirectory(base);
   return base;
 }
+/** The runtime has two user-level launchers and no profile to migrate. */
+export async function runtimePreparationPath(create = false, home = homedir()) {
+  const base = create && process.platform === 'win32' ? await ownedBase(home) : standaloneRoot(home);
+  return join(base, 'runtime-preparation');
+}
+
 export async function profilePath(legacy: string, component: Component, home = homedir()) {
   const target = join(standaloneRoot(home), component), source = join(legacy, component);
   if (await exists(target)) {
@@ -64,16 +69,15 @@ export async function prepareStandalonePath(legacy: string, component: Component
     if (present && !incomplete || !await exists(source)) return target;
     if (incomplete && incomplete.source !== source) throw new Error('Незавершённый перенос принадлежит другому профилю.');
     if (component === 'kimi-cc') await validateProvision(source);
-    if (component === 'kimi-pi') await validateManagedKimiPi(source, signal);
     if (!present) {
       await mkdir(target, { mode: 0o700 });
       await writeFile(join(target, '.migration-pending.json'), JSON.stringify({ schema: 1, source }), { flag: 'wx', mode: 0o600 });
     }
     await cp(source, target, { recursive: true, dereference: false, verbatimSymlinks: true, force: true });
     signal.throwIfAborted();
-    if (component === 'kimi-cc' || component === 'kimi-pi') {
+    if (component === 'kimi-cc') {
       const owner = JSON.parse(await readFile(join(target, 'setup-owner.json'), 'utf8'));
-      if (owner.schema !== 1 || component === 'kimi-cc' && owner.adapter !== ADAPTER || typeof owner.nodeExecutable !== 'string') throw new Error('Неизвестный владелец профиля Kimi.');
+      if (owner.schema !== 1 || owner.adapter !== ADAPTER || typeof owner.nodeExecutable !== 'string') throw new Error('Неизвестный владелец профиля Kimi.');
       let executable = owner.nodeExecutable;
       const inside = relative(resolve(legacy), resolve(executable));
       if (inside && inside !== '..' && !inside.startsWith('..' + sep) && !isAbsolute(inside)) {
@@ -82,14 +86,9 @@ export async function prepareStandalonePath(legacy: string, component: Component
         if (!await exists(runtime)) await cp(join(legacy, 'node-runtime'), runtime, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
         executable = join(base, inside);
       }
-      if (component === 'kimi-pi') {
-        await rebaseManagedKimiPi(source, target, executable, signal);
-        await rebasePiSources(join(target, 'agent', 'settings.json'), dirname(legacy), base,
-          { copiedProfile: { source, target } });
-      } else {
-        await repairProvision(target, { signal, nodeExecutable: executable });
-        await rebaseClaudeProfile(source, target, dirname(legacy), base); await validateProvision(target);
-      }
+      await repairProvision(target, { signal, nodeExecutable: executable });
+      await rebaseClaudeProfile(source, target, dirname(legacy), base);
+      await validateProvision(target);
     }
     await writeFile(join(target, 'migration-source.json'), JSON.stringify({ schema: 1, source }), { mode: 0o600 });
     await rm(join(target, '.migration-pending.json'));

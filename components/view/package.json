@@ -14,10 +14,7 @@
       "icon": "PanelsTopLeft"
     },
     "server": "./bb/server.ts",
-    "app": "./bb/app.tsx",
-    "skills": [
-      "bb/skills"
-    ]
+    "app": "./bb/app.tsx"
   },
   "scripts": {
     "start": "tsx src/main.ts",

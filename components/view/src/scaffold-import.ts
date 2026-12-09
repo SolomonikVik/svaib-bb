@@ -67,8 +67,16 @@ function parseConfig(input: unknown): ScaffoldTreeConfig {
   return fail('invalid_config', 'Нужен действующий проект дерева View v2.');
 }
 const itemId = (path: string) => 'import-' + sha(path).slice(0, 24);
-// These names have a canonical purpose independent of kit completeness.
-// Business units and nonstandard aspects still require evidence from their README.
+const overviewNames = new Set([
+  '_вводная', '_делаем', '_планы', '_хроника', '_решения',
+  '_overview', '_active', '_backlog', '_progress', '_decisions',
+  '01_overview', '02_active', '03_backlog', '04_progress', '05_decisions',
+]);
+function isOverviewEntry(name: string, kind: SnapshotKind) {
+  return kind === 'file' ? name.endsWith('.md') && overviewNames.has(name.slice(0, -3))
+    : kind === 'directory' && overviewNames.has(name);
+}
+
 function canonicalRole(path: string, kind: SnapshotKind): ScaffoldRoleEvidence | undefined {
   const name = path.split('/').at(-1)!;
   // Каркас 5.0.0 и прежние имена: пространство показываем таким, какое оно на диске.
@@ -80,11 +88,8 @@ function canonicalRole(path: string, kind: SnapshotKind): ScaffoldRoleEvidence |
     return { role: 'infrastructure', source: 'Правила работы агента в пространстве.' };
   if (kind === 'file' && /(^|\/)(00_команда\/[^/]+\/профиль|00_team\/[^/]+\/profile|02_team\/[^/]+\/01_profile)\.md$/.test(path))
     return { role: 'workspace', source: 'Профиль сотрудника: отдельный документ, не элемент management kit.' };
-  if (/^(_|0[1-5]_)(вводная|делаем|планы|хроника|решения|overview|active|backlog|progress|decisions)(\.md)?$/.test(name)) {
-    const names = ['_вводная', '_делаем', '_планы', '_хроника', '_решения', '_overview', '_active', '_backlog', '_progress', '_decisions', '01_overview', '02_active', '03_backlog', '04_progress', '05_decisions'];
-    if (names.includes(name.replace(/\.md$/, '')))
-      return { role: 'kit', source: 'Канон management kit: миссия сохраняется в форме файла и папки.' };
-  }
+  if (isOverviewEntry(name, kind))
+    return { role: 'kit', source: 'Канон обзорных файлов: миссия сохраняется в форме файла и папки.' };
   if (kind === 'directory' && /^00_(стратегия|команда|показатели|финансы|проекты|процессы|strategic|team|metrics|finance|projects|processes)$/.test(name))
     return { role: 'aspect', source: 'Канон ракурсов: знак 00_.' };
   if (['00_компания', '00_company', '01_company'].includes(path) && kind === 'directory') return { role: 'unit', source: 'Компания: обязательный узел пространства.' };
@@ -93,6 +98,16 @@ function canonicalRole(path: string, kind: SnapshotKind): ScaffoldRoleEvidence |
 function configFrom(snapshot: ScaffoldSnapshot, companyName: string, roles: Record<string, ScaffoldRoleEvidence>): ScaffoldTreeConfig {
   const root: ScaffoldTreeConfig['tree'][number] = { id: 'root', parentId: null, name: snapshot.root.realPath.replaceAll('\\', '/').split('/').at(-1) || 'пространство', type: 'folder', note: 'Фактический каркас; содержимое файлов не передаётся.', role: 'root', locked: true, fixedName: false, placeholder: false, proposed: false, acceptsBlocks: false, projectContainer: false, clientContainer: false, template: null, viewKind: null };
   const tree = [root]; const visible = new Set(['']); const protectedParents = new Set<string>();
+  // One direct overview identifies its parent. A bounded snapshot never needs
+  // the contents of the overview or a lookup inside an unread branch.
+  const overviewByFolder = new Map<string, string>();
+  for (const entry of snapshot.entries) {
+    if (entry.opaqueReason && !['depth_limit', 'file_size'].includes(entry.opaqueReason)) continue;
+    const slash = entry.path.lastIndexOf('/');
+    if (slash < 0) continue;
+    const folder = entry.path.slice(0, slash), name = entry.path.slice(slash + 1);
+    if (isOverviewEntry(name, entry.kind) && !overviewByFolder.has(folder)) overviewByFolder.set(folder, name);
+  }
   // Entries the editor cannot represent still protect their visible parent.
   const hiddenParents = new Set(snapshot.entries.filter(entry => !['file', 'directory'].includes(entry.kind) || !validName(entry.path.split('/').at(-1)!)).map(entry => entry.path.split('/').slice(0, -1).join('/')));
   for (const entry of snapshot.entries) {
@@ -101,13 +116,17 @@ function configFrom(snapshot: ScaffoldSnapshot, companyName: string, roles: Reco
     // as ordinary writable files in the editor.
     if (!visible.has(parent) || !validName(name) || !['file', 'directory'].includes(entry.kind)) continue;
     const folder = entry.kind === 'directory';
-    const evidence = canonicalRole(entry.path, entry.kind) ?? (Object.hasOwn(roles, entry.path) ? roles[entry.path] : undefined);
-    const role = evidence?.role ?? (folder && ['00_company', '01_company'].includes(entry.path) ? 'unit' : 'root');
+    const namedRole = canonicalRole(entry.path, entry.kind);
+    const overview = folder && (!namedRole || namedRole.role === 'aspect') ? overviewByFolder.get(entry.path) : undefined;
+    const evidence = namedRole ?? (Object.hasOwn(roles, entry.path) ? roles[entry.path] : undefined);
+    const role = overview ? 'unit' : evidence?.role ?? 'root';
     const unit = folder && role === 'unit';
     const locked = entry.opaqueReason !== null || protectedParents.has(parent) || (folder && hiddenParents.has(entry.path));
     const collection = entry.opaqueReason?.match(/^collection:(\d+):(\d+)$/);
     const boundary = collection ? `Содержимое: папок — ${collection[1]}, файлов — ${collection[2]}.` : entry.opaqueReason === 'depth_limit' ? 'Не загружено.' : entry.opaqueReason === 'private' ? 'Приватное. Содержимое скрыто.' : locked ? 'Содержимое не раскрыто.' : '';
-    const note = [boundary, evidence ? `Основание: ${evidence.source}` : role === 'root' ? 'Роль не определена.' : ''].filter(Boolean).join(' ');
+    // On refresh, infer this role again instead of treating last snapshot's note as a role hint.
+    const note = [boundary, overview ? `Обзорный файл: ${overview}` :
+      evidence ? `Основание: ${evidence.source}` : role === 'root' ? 'Роль не определена.' : ''].filter(Boolean).join(' ');
     tree.push({ ...root, id: itemId(entry.path), parentId: parent ? itemId(parent) : 'root', name, type: folder ? 'folder' : 'file', note, role, locked, acceptsBlocks: unit && !locked, projectContainer: false, viewKind: unit ? 'unit' : null });
     if (folder) { visible.add(entry.path); if (locked) protectedParents.add(entry.path); }
   }

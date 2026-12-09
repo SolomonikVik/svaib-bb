@@ -3,6 +3,7 @@ import { experimental_NewThreadComposer as Composer, useBbNavigate, useRealtime,
 import { ViewSurface } from 'bb-plugin-svaib-view-pilot/renderer';
 import type { View } from 'bb-plugin-svaib-view-pilot/model';
 import type { viewRpcContract } from './view-module';
+import { spaceConstructorLaunch } from './space-constructor-launch';
 
 type Target = { companyId:string; projectId:string; environmentId:string; workspaceKey:string };
 type Result = { kind:'draft'; target:Target } | { kind:'saved'; view:View; target:Target }
@@ -60,7 +61,7 @@ export function WorkspaceConstructorView({ workspaceId, accountId }: { workspace
               JSON.stringify(next.target) !== JSON.stringify(draft.target)) throw new Error('Рабочее место или конструктор изменились. Открой запрос заново.');
             if (request.projectId !== next.target.projectId || request.environment.type !== 'reuse' || request.environment.environmentId !== next.target.environmentId)
               throw new Error('Выбери рабочую папку этой компании. Черновик сохранён.');
-            const thread = await sdk.threads.spawn({...request,title:'Конструктор пространства',pluginMetadata:{workspaceCompanyId:next.target.companyId}});
+            const thread = await sdk.threads.spawn({...request,title:'Конструктор пространства',pluginMetadata:spaceConstructorLaunch(next.target.companyId)});
             if (seq === generation.current) navigate.toThread(thread.id);
           } finally { launching.current = false; }
         }} />

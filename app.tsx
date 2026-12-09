@@ -20,11 +20,13 @@ import { PersonalOverview, PersonalSectionPage, PersonalActionsPage, PersonalDoc
 import type { PersonalLibraryState } from "./PersonalViews";
 import { AccountPage, AccountRouter } from "./account/app";
 import { ViewPanel } from "./ViewPanel";
-import { PersonalRuntimePreparation, PersonalModelSetup } from './PersonalSetupPanels';
+import { PersonalModelSetup } from './PersonalSetupPanels';
 import { UserPreferencesProvider, useUserPreferences } from './UserPreferences';
 import { defaultUserPreferences, orderWorkspaces, startupRoute } from './user-preferences-contract';
 import { useViewPresentation } from "./ViewLauncher";
 import { WorkspaceTasksView, workspaceViewTab } from './WorkspaceTasksView';
+import { hasProjectThreadList, ProjectThreadList } from './ProjectThreadList';
+import { PROJECT_THREAD_LIST_ID } from './project-thread-list-preference';
 import { lastCompanyWorkspace, rememberCompanyWorkspace } from './company-navigation';
 import { clearCabinetSnapshots } from './account/cabinet-cache';
 import { clearCompanyDirectories } from './CompanyList';
@@ -247,7 +249,7 @@ function WorkplaceRouterContent({ subPath = '' }: PluginNavPanelProps) {
     </div></nav>
     {!cabinet && personal?.error && <p className="svb-feedback" role="status">Личные настройки: {personal.error}</p>}
     {waitingPreferences ? <p className="svb-feedback" role="status">Загружаю рабочее место…</p> : preferencesMismatch ? <Feedback error="Аккаунт изменился. Обнови рабочее место." retry={() => { refresh(); void personal?.refresh(); }} /> : cabinet ? <AccountRouter subPath={route.slice('settings/account'.length).replace(/^\//, '')} production workspaces={data?.workspaces}
-      preparationPanels={<><PersonalRuntimePreparation accountId={data?.accountId} /><PersonalModelSetup accountId={data?.accountId} /></>} /> : <WorkplacePage key={data?.accountId ?? "local"} subPath={route} overview={overview} />}
+      preparationPanels={<PersonalModelSetup accountId={data?.accountId} />} /> : <WorkplacePage key={data?.accountId ?? "local"} subPath={route} overview={overview} />}
   </div>;
 }
 function WorkplacePage({ subPath = "", overview }: Partial<PluginNavPanelProps> & { overview: ReturnType<typeof useOverview> }) {
@@ -277,7 +279,7 @@ function WorkplacePage({ subPath = "", overview }: Partial<PluginNavPanelProps> 
     onSource: (sourceId: string) => go({ kind: "source", sourceId, returnTo: place }),
     onAction: (action: Action, context?: ActionContext) => go({ kind: "action", action, context, returnTo: place }),
   } : null;
-  if (data && !error && (!workspace || data.workspaces.length === 0)) return <AccountPage production workspaces={data.workspaces} preparationPanels={<><PersonalRuntimePreparation accountId={data.accountId ?? null} /><PersonalModelSetup accountId={data.accountId ?? null} /></>} />;
+  if (data && !error && (!workspace || data.workspaces.length === 0)) return <AccountPage production workspaces={data.workspaces} preparationPanels={<PersonalModelSetup accountId={data.accountId ?? null} />} />;
   return <div className={`svb svb-workplace${view.kind === "thread" ? " svb-workplace-chat" : ""}`}>
     {view.kind === "thread" && workspace ? <div className="svb-conversation"><div className="svb-conversation-heading"><button className="svb-back" onClick={() => { refresh(); go(view.returnTo); }}><Glyph name="ArrowLeft" />{view.metricsRefresh ? "К графикам" : placeLabel(view.returnTo, workspace)}</button><span>{view.title}</span><button className="svb-text-button" onClick={() => navigate.toThread(view.threadId)}>Открыть разговор<Glyph name="ArrowUpRight" /></button></div><ThreadChat threadId={view.threadId} variant="full" layout="contained" permissionPolicy="inherit" className="svb-thread-chat" /></div> : <div className="svb-scroll" ref={scroll}><div className="svb-page">
       {data && error && <Feedback error={error} retry={refresh} />}
@@ -315,11 +317,12 @@ function FixedContextPanel(props: PluginNavPanelProps) {
  return <ContextPanel {...props} selected={selected || undefined} clear={selected?.clear}/>;
 }
 export default definePluginApp(app => {
+  if (hasProjectThreadList) app.slots.experimental_threadList({ id: PROJECT_THREAD_LIST_ID, title: 'svaib · короткий список',
+    description: 'Последние треды каждого проекта с раскрытием полной истории.', component: ProjectThreadList });
   app.experimental_icons.register({ name: "svaib-workplace/brand", component: ({className}) => <svg className={className} viewBox="0 0 24 24" fill="none" aria-hidden="true"><text x="2" y="20" fontFamily="Montserrat, Inter, sans-serif" fontSize="25" fontWeight="800" fill="var(--svb-teal, #00B4A6)">s</text><circle cx="21" cy="19.5" r="2" fill="#FF4D8D"/></svg> });
   app.experimental_icons.register({ name: "svaib-workplace/compass", component: ({className}) => <Glyph name="Compass" className={className} /> });
   app.slots.navPanel({ id: "workplace", path: "workplace", title: "svaib", icon: "svaib-workplace/brand", component: WorkplaceRouter });
-  app.slots.settingsSection({ id: 'runtime-preparation', title: 'Подготовка компьютера', component: () => <UserPreferencesProvider><PersonalRuntimePreparation settings /></UserPreferencesProvider> });
-  app.slots.settingsSection({ id: 'kimi-setup', title: 'Доступ к моделям', component: () => <UserPreferencesProvider><PersonalModelSetup settings /></UserPreferencesProvider> });
+  app.slots.settingsSection({ id: 'kimi-setup', title: 'Техническая настройка агента', component: () => <UserPreferencesProvider><PersonalModelSetup settings /></UserPreferencesProvider> });
   app.slots.experimental_tab({ ...contextTab, title: "Контекст", icon: "svaib-workplace/compass", component: FixedContextPanel, layout: "flush" });
   app.slots.homepageSection({ id: "workplace-home", title: "svaib · рабочее место", component: HomeSection });
   app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: "svaib-context", title: "Контекст svaib", icon: "svaib-workplace/compass", component: () => <ContextPanel />, layout: "flush" });

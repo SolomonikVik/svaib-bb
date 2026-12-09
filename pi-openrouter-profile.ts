@@ -4,10 +4,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import lockfile from 'proper-lockfile';
 import { discoverNativePi, nativePiDirectory, probeNativePiVersion, type NativePiOptions } from './kimi-pi-native';
-import { autoRouterModel, autoRouterEffortMap, autoRouterTiers, autoRouterTierSchema, minimumAutoRouterPiVersion, piAutoOverrideNames, piOpenRouterInput, piAutoRouterId } from './pi-openrouter-contract';
+import { autoRouterModel, autoRouterEffortMap, autoRouterTiers, autoRouterTierSchema, minimumAutoRouterPiVersion, piAutoOverrideNames, piOpenRouterInput, piAutoRouterId, piAutoRouterModel } from './pi-openrouter-contract';
 import type { AutoRouterTier, PiOpenRouterInput, PiOpenRouterStatus } from './pi-openrouter-contract';
-import { redactPiModels } from './pi-openrouter-probe';
-import { openRouterAutoScope, readNativePiScope } from './pi-openrouter-scope';
 
 type Json = Record<string, unknown>;
 type Snapshot = { path: string; raw: Buffer | null; data: Json };
@@ -15,11 +13,6 @@ type ProfileFile = 'models' | 'auth' | 'settings';
 export type PiOpenRouterOptions = Pick<NativePiOptions, 'agentDir' | 'env' | 'resolveRegistration' | 'probeVersion'> & {
   environmentCredential?: boolean;
   beforeWrite?: (file: ProfileFile) => void | Promise<void>;
-};
-type PiOpenRouterApplyOptions = PiOpenRouterOptions & {
-  tempDir: string;
-  credentialNames?: readonly string[];
-  resolveScope?: typeof readNativePiScope;
 };
 const problem = () => new Error('PI_AUTO_PROFILE');
 const routerPluginId = 'auto-router';
@@ -67,12 +60,16 @@ async function publish(before: Snapshot, next: Json, signal: AbortSignal) {
   } finally { await rm(temporary, { force: true }); }
 }
 
-function router(models: Json) {
+function routerProvider(models: Json) {
   const providers = object(models.providers), provider = object(providers.openrouter);
   const baseUrls = [defaultBaseUrl, 'https://eu.openrouter.ai/api/v1'];
   if (provider.baseUrl !== undefined && (typeof provider.baseUrl !== 'string' || !baseUrls.includes(provider.baseUrl.replace(/\/$/, '')))
     || provider.api !== undefined && provider.api !== 'openai-completions'
     || provider.models !== undefined && (!Array.isArray(provider.models) || provider.models.some(model => object(model).id === piAutoRouterId))) throw problem();
+  return { providers, provider };
+}
+
+function router({ providers, provider }: ReturnType<typeof routerProvider>) {
   const overrides = object(provider.modelOverrides), model = object(overrides[piAutoRouterId]);
   const sampling = object(model.samplingParams);
   const effort = object(model.thinkingLevelMap), compat = object(model.compat);
@@ -110,11 +107,13 @@ function router(models: Json) {
   return { providers, provider, overrides, model, next };
 }
 
+export const defaultPiAutoOverride = () => router(routerProvider({})).next;
+
 /** Check the Auto-specific fields actually loaded by Pi, not just the advertised picker. */
 export function matchesAutoRouterModes(raw: unknown): boolean {
   try {
     const loaded = object(raw);
-    const { next } = router({ providers: { openrouter: { modelOverrides: { [piAutoRouterId]: loaded } } } });
+    const { next } = router({ providers: {}, provider: { modelOverrides: { [piAutoRouterId]: loaded } } });
     return (['reasoning', 'compat', 'thinkingLevelMap', 'samplingParams', 'samplingParamsByThinkingLevel'] as const)
       .every(key => isDeepStrictEqual(loaded[key], next[key]));
   } catch { return false; }
@@ -123,7 +122,7 @@ export function matchesAutoRouterModes(raw: unknown): boolean {
 function credential(auth: Json, provider: Json, options: PiOpenRouterOptions): PiOpenRouterStatus['credential'] {
   const found = object(auth.openrouter);
   if (found.type === 'api_key' && typeof found.key === 'string' && found.key.trim()) {
-    return found.key.startsWith('!') || found.key.startsWith('$') ? 'external' : 'key';
+    return found.key.startsWith('!') || found.key.includes('$') ? 'external' : 'key';
   }
   if (found.type === 'oauth' || options.environmentCredential || (options.env ?? process.env).OPENROUTER_API_KEY
     || typeof provider.apiKey === 'string' && provider.apiKey.trim()) return 'external';
@@ -151,25 +150,39 @@ async function profile(directory: string, options: PiOpenRouterOptions) {
   const settings = await snapshot(join(directory, 'settings.json'));
   if (settings.data.enabledModels !== undefined && (!Array.isArray(settings.data.enabledModels)
     || !settings.data.enabledModels.every(model => typeof model === 'string'))) throw problem();
-  const auto = router(models.data);
-  return { auth, models, settings, auto, credential: credential(auth.data, auto.provider, options) };
+  const source = routerProvider(models.data);
+  const access = credential(auth.data, source.provider, options);
+  let auto;
+  try { auto = router(source); }
+  catch (error) {
+    // A local key can be rotated independently of a custom Auto routing policy.
+    if (access !== 'key' || !(error instanceof Error) || error.message !== 'PI_AUTO_PROFILE') throw error;
+  }
+  const status = { credential: access, configured: !!auto && matchesAutoRouterModes(auto.model) && !needsAutoSelector(settings.data.enabledModels),
+    ...(!auto && { customRouting: true as const }) };
+  return { auth, models, settings, auto, status };
+}
+
+function needsAutoSelector(selectors: unknown) {
+  return Array.isArray(selectors) && selectors.length > 0
+    && !selectors.some(value => /^openrouter\s*\/\s*auto(?::|$)/i.test(value));
 }
 
 export async function inspectPiOpenRouter(signal: AbortSignal, options: PiOpenRouterOptions = {}): Promise<PiOpenRouterStatus> {
   const directory = directoryFor(options);
   const current = await profile(directory, options);
   const { pi } = await registration(directory, signal, options);
-  return { pi, credential: current.credential };
+  return { pi, ...current.status };
 }
 
-export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortSignal, options: PiOpenRouterApplyOptions): Promise<PiOpenRouterStatus> {
+export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortSignal, options: PiOpenRouterOptions = {}): Promise<PiOpenRouterStatus> {
   const setup = piOpenRouterInput.parse(input);
   const directory = directoryFor(options);
   await profile(directory, options); // Fail before creating files on malformed or unsupported profiles.
   const { launch, pi } = await registration(directory, signal, options);
   if (pi !== 'ready' || !launch) throw new Error('PI_AUTO_VERSION');
   signal.throwIfAborted();
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!setup.replaceKey) await mkdir(directory, { recursive: true, mode: 0o700 });
   await regular(directory, true);
   const releases: Array<() => Promise<void>> = [];
   let compromised = false;
@@ -189,52 +202,36 @@ export async function applyPiOpenRouter(input: PiOpenRouterInput, signal: AbortS
       }
     }
     const current = await profile(directory, options);
-    if (current.credential === 'missing' && !setup.apiKey) throw new Error('PI_AUTO_KEY');
-    if (setup.replaceKey && current.credential !== 'key') throw new Error('PI_AUTO_KEY');
-    if (setup.apiKey && current.credential !== 'missing' && !setup.replaceKey) throw new Error('PI_AUTO_KEY_EXISTS');
-    const scope = await (options.resolveScope ?? readNativePiScope)(launch, options.tempDir, {
-      auth: current.auth.data, models: current.models.data, settings: current.settings.data,
-      credentialNames: [...Object.keys(options.env ?? process.env), ...options.credentialNames ?? []],
-    }, signal);
-    checked();
-    const { auto } = current;
-    const models = { ...current.models.data, providers: { ...auto.providers, openrouter: { ...auto.provider, modelOverrides: {
-      ...auto.overrides, [piAutoRouterId]: auto.next,
-    } } } };
-    const settings: Json = { ...current.settings.data, enabledModels: openRouterAutoScope(scope) };
-    // The OpenRouter catalog has two Auto IDs. A saved default for the removed
-    // entry must follow Auto, or Pi would pick the first unrelated model.
-    if (settings.defaultProvider === 'openrouter' && settings.defaultModel === autoRouterModel) settings.defaultModel = piAutoRouterId;
     async function commit(file: ProfileFile, next: Json) {
       await options.beforeWrite?.(file);
       checked();
       await publish(current[file], next, signal);
     }
-    await commit('models', models);
-    let access = current.credential;
-    if (setup.apiKey && (access === 'missing' || setup.replaceKey)) {
-      // New credentials are scoped to the Pi profile, not the media plugin.
-      const openrouter = { type: 'api_key', key: setup.apiKey };
-      await commit('auth', { ...current.auth.data, openrouter });
-      access = 'key';
+    async function writeKey(apiKey: string) {
+      await commit('auth', { ...current.auth.data, openrouter: { ...object(current.auth.data.openrouter), type: 'api_key', key: apiKey } });
     }
+    if (setup.replaceKey) {
+      if (current.status.credential !== 'key' || !setup.apiKey) throw new Error('PI_AUTO_KEY');
+      await writeKey(setup.apiKey);
+      return { pi, ...current.status };
+    }
+    if (current.status.credential === 'missing' && !setup.apiKey) throw new Error('PI_AUTO_KEY');
+    if (setup.apiKey && current.status.credential !== 'missing') throw new Error('PI_AUTO_KEY_EXISTS');
+    checked();
+    const { auto } = current;
+    if (!auto) throw problem();
+    const models = { ...current.models.data, providers: { ...auto.providers, openrouter: { ...auto.provider, modelOverrides: {
+      ...auto.overrides, [piAutoRouterId]: auto.next,
+    } } } };
+    const settings = { ...current.settings.data };
+    const selectors = settings.enabledModels as string[] | undefined;
+    // An unrestricted profile stays unrestricted. Keep every user's selector and default.
+    if (selectors && needsAutoSelector(selectors)) settings.enabledModels = [...selectors, piAutoRouterModel];
+    await commit('models', models);
+    if (setup.apiKey) await writeKey(setup.apiKey);
     await commit('settings', settings);
-    return { pi, credential: access };
+    return { pi, credential: setup.apiKey ? 'key' : current.status.credential, configured: true };
   } finally {
     for (const release of releases.reverse()) await release().catch(() => {});
   }
-}
-
-/** Only the model configuration, with credentials redacted, reaches the offline resolver. */
-export async function readPiOpenRouterCheck(signal: AbortSignal, options: PiOpenRouterOptions = {}) {
-  const directory = directoryFor(options);
-  await regular(directory, true);
-  const models = await snapshot(join(directory, 'models.json'));
-  const auto = router(models.data);
-  if (!models.raw || !matchesAutoRouterModes(auto.model)) return null;
-  const { launch, pi } = await registration(directory, signal, options);
-  if (!launch || pi !== 'ready') throw new Error('PI_AUTO_VERSION');
-  // Retain the structure Pi validates, including malformed entries, without
-  // carrying real keys, secret headers or shell-backed credentials to the child.
-  return { launch, models: redactPiModels(models.data) };
 }

@@ -49,9 +49,10 @@ export function CompanyList({ accountId, companies, selectedCompanyId, verified,
     finally { setBusy(false); }
   }
   async function useFolder(company: Company, target: CompanyTarget) {
-    accept(await rpc.call('bindCompanyWorkspace', { companyId: company.companyId, environmentId: target.environmentId }));
+    const updated = await rpc.call('bindCompanyWorkspace', { companyId: company.companyId, environmentId: target.environmentId });
+    accept(updated);
     setConnecting(null);
-    onConnect(company, target);
+    if (!updated.companies.find(row => row.companyId === company.companyId)?.piTrustIssue) onConnect(company, target);
   }
   async function chooseFolder(company: Company) {
     setConnecting(null);
@@ -73,6 +74,7 @@ export function CompanyList({ accountId, companies, selectedCompanyId, verified,
         {c.workspaceId && last === c.workspaceId && <span className="svaib-company-badge">Последняя открытая</span>}</div>
         <p className="svaib-account-note">{c.role === 'owner' ? 'Владелец' : 'Участник'} · {c.ready ? `Пространство подключено${c.projectName ? ' · ' + c.projectName : ''}` : c.issue || 'Папка на этом компьютере не выбрана'}</p>
         {c.localPath && <p className="svaib-account-note svaib-company-path">Папка на этом компьютере: {c.localPath}</p>}
+        {c.piTrustIssue && <p className="svaib-account-note" role="status">{c.piTrustIssue}</p>}
         {c.ready && <button className="svaib-company-path-change" disabled={busy || !verified}
           onClick={() => void act(() => chooseFolder(c))}>Изменить папку</button>}</div>
       {c.ready ? <><label className="svaib-company-toggle"><input type="checkbox" checked={c.visible} disabled={busy || !verified}

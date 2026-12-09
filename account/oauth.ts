@@ -31,20 +31,35 @@ const tokenSchema = z.object({
   access_token: z.string().min(1), token_type: z.string().regex(/^bearer$/i),
   refresh_token: z.string().min(1).optional(), expires_in: z.number().int().positive().max(31_536_000),
 });
-interface Pending { state: string; verifier: string; redirect: string; clientId: string; server: Server; generation: number }
+interface Pending {
+  state: string; verifier: string; redirect: string; clientId: string; server?: Server;
+  browserNonce?: string; generation: number;
+}
+export interface WebOAuth {
+  redirect: string;
+  validateAccount(accessToken: string): Promise<boolean>;
+}
 export class OAuthBeginError extends Error {
   constructor(readonly startedEpoch: number, readonly failureEpoch: number) {
     super('Не удалось начать вход в svaib. Проверь соединение и повтори.');
   }
 }
 
-function finishPage(response: ServerResponse, ok: boolean, expired = false) {
-  response.writeHead(expired ? 410 : ok ? 200 : 400, {
+export function loginPage(ok: boolean, expired = false) {
+  return {
+    status: expired ? 410 : ok ? 200 : 400,
+    headers: {
     'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
     'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
     'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
-  });
-  response.end(`<!doctype html><html lang="ru"><meta charset="utf-8"><title>svaib</title><h1>${ok ? 'Вход выполнен' : expired ? 'Время входа истекло' : 'Вход не завершён'}</h1><p>${ok ? 'Вернись в BB. Это окно можно закрыть.' : 'Вернись в BB на страницу svaib и продолжи разговор с агентом. Уже работающие входы сохранятся.'}</p></html>`);
+    },
+    body: `<!doctype html><html lang="ru"><meta charset="utf-8"><title>svaib</title><h1>${ok ? 'Вход выполнен' : expired ? 'Время входа истекло' : 'Вход не завершён'}</h1><p>${ok ? 'Вернись в BB. Это окно можно закрыть.' : 'Вернись в BB на страницу svaib и продолжи разговор с агентом. Уже работающие входы сохранятся.'}</p></html>`,
+  };
+}
+function finishPage(response: ServerResponse, ok: boolean, expired = false) {
+  const page = loginPage(ok, expired);
+  response.writeHead(page.status, page.headers);
+  response.end(page.body);
 }
 
 /** One account per local BB server. No credentials ever leave this backend. */
@@ -58,7 +73,8 @@ export class OAuthConnection {
   private writes: Promise<void> = Promise.resolve();
   private error = '';
   constructor(private readonly store: SessionStore, private readonly changed: () => void,
-    private readonly fetcher: Fetcher = fetch, private readonly endpoints = SVAIB_OAUTH) {}
+    private readonly fetcher: Fetcher = fetch, private readonly endpoints = SVAIB_OAUTH,
+    private readonly web?: WebOAuth) {}
 
   get waiting() { return this.starting || this.pending !== null || this.exchanging !== null; }
   get message() { return this.error; }
@@ -126,13 +142,25 @@ export class OAuthConnection {
   }
 
   async begin(): Promise<{ authorizationUrl: string }> {
+    if (this.web) throw new Error('Начни вход с кнопки кабинета в браузере.');
+    return this.beginFlow();
+  }
+
+  async beginWeb(): Promise<{ authorizationUrl: string; browserNonce: string }> {
+    if (!this.web || !this.endpoints.clientId) throw new Error('Вход из браузера не настроен.');
+    const browserNonce = randomBytes(32).toString('base64url');
+    const { authorizationUrl } = await this.beginFlow(browserNonce);
+    return { authorizationUrl, browserNonce };
+  }
+
+  private async beginFlow(browserNonce?: string): Promise<{ authorizationUrl: string }> {
     if (this.starting || this.pending || this.exchanging !== null) throw new Error('Вход уже начат. Заверши или отмени его.');
     this.starting = true;
-    try { return await this.start(); }
+    try { return await this.start(browserNonce); }
     finally { this.starting = false; }
   }
 
-  private async start(): Promise<{ authorizationUrl: string }> {
+  private async start(browserNonce?: string): Promise<{ authorizationUrl: string }> {
     if (this.disposed) throw new Error('Плагин перезагружается. Открой страницу заново.');
     if (this.pending) throw new Error('Вход уже начат. Заверши или отмени его.');
     const generation = ++this.generation;
@@ -142,23 +170,25 @@ export class OAuthConnection {
     this.error = '';
     const state = randomBytes(32).toString('base64url');
     const verifier = randomBytes(48).toString('base64url');
-    const server = createServer((request, response) => {
-      // A callback from an expired listener can never consume a newer request.
-      if (generation !== this.generation) { finishPage(response, false, true); return; }
-      void this.callback(request.url ?? '', request.headers.host ?? '', response).catch(() => {
-        if (!response.headersSent) finishPage(response, false);
+    let redirect = this.web?.redirect;
+    let server: Server | undefined;
+    if (!redirect) {
+      server = createServer((request, response) => {
+        if (generation !== this.generation) { finishPage(response, false, true); return; }
+        void this.complete(request.url ?? '', request.headers.host ?? '').then(ok => {
+          finishPage(response, ok);
+        }).catch(() => { if (!response.headersSent) finishPage(response, false); });
       });
-    });
-    server.headersTimeout = 5_000; server.requestTimeout = 10_000;
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(this.endpoints.callbackPort ?? 0, '127.0.0.1', resolve); });
-    if (this.disposed || generation !== this.generation) { server.close(); throw new Error('Вход отменён.'); }
-    const address = server.address();
-    if (!address || typeof address === 'string') { server.close(); throw new Error('Не удалось открыть локальный адрес возврата.'); }
-    const redirect = `http://127.0.0.1:${address.port}/callback`;
-    // One receiver belongs to the BB process, not to a model turn or browser pause.
-    // AS request/code expiry is enforced by the provider, never prolonged here.
-    server.unref();
-    this.pending = { state, verifier, redirect, clientId: '', server, generation };
+      const listener = server;
+      listener.headersTimeout = 5_000; listener.requestTimeout = 10_000;
+      await new Promise<void>((resolve, reject) => { listener.once('error', reject); listener.listen(this.endpoints.callbackPort ?? 0, '127.0.0.1', resolve); });
+      if (this.disposed || generation !== this.generation) { listener.close(); throw new Error('Вход отменён.'); }
+      const address = listener.address();
+      if (!address || typeof address === 'string') { listener.close(); throw new Error('Не удалось открыть локальный адрес возврата.'); }
+      redirect = `http://127.0.0.1:${address.port}/callback`;
+      listener.unref();
+    }
+    this.pending = { state, verifier, redirect, clientId: '', server, generation, browserNonce };
     try {
       if (!this.endpoints.clientId && !this.endpoints.registration) {
         throw new Error('Не указан OAuth client ID тестового контура.');
@@ -189,18 +219,25 @@ export class OAuthConnection {
     }
   }
 
-  private async callback(rawUrl: string, host: string, response: ServerResponse) {
+  async finishWeb(url: URL, browserNonce: string): Promise<boolean> {
+    if (!this.web || !browserNonce || url.protocol !== 'https:') return false;
+    return this.complete(url.href, url.host, browserNonce);
+  }
+
+  private async complete(rawUrl: string, host: string, browserNonce?: string): Promise<boolean> {
     const pending = this.pending;
-    if (!pending) { finishPage(response, false); return; }
+    if (!pending) return false;
     const url = new URL(rawUrl, pending.redirect);
+    const target = new URL(pending.redirect);
     // A rejected/unrelated request must not consume a legitimate pending login.
-    if (host !== new URL(pending.redirect).host || url.pathname !== '/callback'
+    if (host !== target.host || url.origin !== target.origin || url.pathname !== target.pathname
+      || pending.browserNonce !== browserNonce
       || url.searchParams.getAll('state').length !== 1 || url.searchParams.get('state') !== pending.state) {
-      finishPage(response, false); return;
+      return false;
     }
     this.pending = null;
     this.exchanging = pending.generation;
-    pending.server.close();
+    pending.server?.close();
     try {
       const codes = url.searchParams.getAll('code');
       if (url.searchParams.has('error') || codes.length !== 1 || !codes[0] || !pending.clientId) throw new Error();
@@ -210,23 +247,26 @@ export class OAuthConnection {
           code: codes[0], redirect_uri: pending.redirect, code_verifier: pending.verifier }),
       });
       const token = tokenSchema.parse(raw);
+      if (this.web && !await this.web.validateAccount(token.access_token)) throw new Error();
       if (this.disposed || pending.generation !== this.generation) throw new Error();
       await this.save(JSON.stringify({ clientId: pending.clientId, accessToken: token.access_token,
         ...(this.endpoints.sessionBinding ? { sessionBinding: this.endpoints.sessionBinding } : {}),
         ...(token.refresh_token ? { refreshToken: token.refresh_token } : {}), expiresAt: Date.now() + token.expires_in * 1000 }), pending.generation);
       if (this.disposed || pending.generation !== this.generation) throw new Error();
-      this.error = ''; finishPage(response, true);
+      this.error = '';
+      return true;
     } catch {
       if (pending.generation === this.generation) this.error = 'Вход не завершён. Начни вход заново.';
-      finishPage(response, false);
+      return false;
+    } finally {
+      if (this.exchanging === pending.generation) this.exchanging = null;
+      this.notify();
     }
-    if (this.exchanging === pending.generation) this.exchanging = null;
-    this.notify();
   }
 
   cancel() {
     ++this.generation; this.refresh = null; this.exchanging = null;
-    if (this.pending) { this.pending.server.close(); this.pending = null; }
+    if (this.pending) { this.pending.server?.close(); this.pending = null; }
     this.notify();
   }
 

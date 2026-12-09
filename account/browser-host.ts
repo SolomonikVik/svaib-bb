@@ -1,131 +1,103 @@
+import type { SetupPackageResult, SetupResetResult } from '../runtime-settings-contract';
 import { spawn } from 'node:child_process';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk/host';
 import { browserContract } from './browser-contract';
 import { applyPiOpenRouter, inspectPiOpenRouter } from '../pi-openrouter-profile';
-import { verifyPiOpenRouter } from '../pi-openrouter-check';
+import { preparePiWorkspaceTrust } from '../pi-workspace-trust';
 import { checkInstalledCodexHooks } from './hook-check';
 import { nativeHookAutomatic } from './hook-native';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
+import { homedir } from 'node:os';
+import { experimental_hostToolchain as toolchain } from '@get-bb/plugin-sdk/process';
+import { piAutoOverrideNames } from '../pi-openrouter-contract';
 import { inspectMigratedKimi, prepareKimi, refreshKimiCatalog, replaceKimiKey } from '../kimi-host';
-import { inspectKimiPi, prepareKimiPi } from '../kimi-pi-host';
-import { inspectNativeKimiPi, prepareNativeKimiPi } from '../kimi-pi-native';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { inspectNativeKimiPi, nativePiDirectory, prepareNativeKimiPi } from '../kimi-pi-native';
+import { resetPiConfiguration } from '../pi-setup-reset';
+import { randomUUID } from 'node:crypto';
 import { kimiDiagnostics, kimiDiagnosticSignals, kimiStep } from '../kimi-diagnostics';
 import { logKimiRuntime } from '../kimi-runtime-diagnostics';
 import { prepareKimiRuntime } from '../kimi-runtime-preparation';
-import { inspectRuntime, prepareRuntime, cancelRuntime } from '../runtime-preparation';
+import { inspectRuntime, prepareRuntime, cancelRuntime, type RuntimePreparationOptions, type RuntimeView } from '../runtime-preparation';
 import { runtimeSignals } from '../runtime-contract';
-import { prepareStandalonePath, profilePath, standaloneRoot } from '../standalone-paths';
-import { maintainHarness } from '../harness-maintenance';
-import { onboardingContract } from '../onboarding-contract';
-import { runtimeEnvironment } from '../runtime-preparation';
+import { prepareStandalonePath, profilePath, runtimePreparationPath, standaloneRoot } from '../standalone-paths';
+import { maintainHarness, piIdle, type HarnessTarget } from '../harness-maintenance';
 import { persistHookEnvironment } from '../persistent-environment';
-import { spawnNativeCommand } from '../native-command';
-import { experimental_hostToolchain as toolchain } from '@get-bb/plugin-sdk/process';
-import hookProbe from './hook-probe-source.json';
 
-const maintenanceScope = (value: { provider: string; executable?: string; args?: string[] }) =>
-  createHash('sha256').update(JSON.stringify([value.provider, value.executable, value.args])).digest('hex');
+async function prepareComputerRuntime(dataDir: string, signal: AbortSignal, options: RuntimePreparationOptions = {}) {
+  const root = await runtimePreparationPath(true);
+  const view = await prepareRuntime(root, signal, { ...options, legacyRoot: join(dataDir, 'runtime-preparation') });
+  try { await persistHookEnvironment(root, view, signal); }
+  catch { return { root, view: { ...view, status: 'failed' as const, message: 'Не удалось сохранить Python или Git Bash в настройках пользователя Windows.' } }; }
+  return { root, view };
+}
+
+function stockPiEnvironment() {
+  const env = toolchain.environment();
+  if (piAutoOverrideNames.some(name => env[name] || process.env[name])) throw new Error('PI_FOREIGN_ENV');
+  return env;
+}
+
+async function resetPackage(target: Omit<HarnessTarget, 'cwd'>, signal: AbortSignal): Promise<SetupResetResult> {
+  try {
+    const result = await maintainHarness({ ...target, cwd: homedir() }, { reset: true, install: false, update: false, trust: false }, signal);
+    return { state: result.state === 'removed' ? 'reset' : result.reason === 'not-installed' ? 'absent' : 'skipped', message: result.message };
+  } catch {
+    return { state: 'skipped', message: 'Штатный менеджер не подтвердил сброс пакета svaib.' };
+  }
+}
+
 // The authorization URL never passes through a model, terminal or saved thread.
 export default experimental_defineHostEntry({ contract: browserContract, experimental_signals: { ...kimiDiagnosticSignals, ...runtimeSignals }, handlers: {
-  async computerPrepare(input, context) {
-    const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'runtime-preparation', context.signal);
-    const view = await prepareRuntime(root, context.signal, { ...(input.context ? { context: input.context } : {}),
-      progress: ({ platform, status, step, message, context: scope }) => context.experimental_emitSignal('runtimeProgress', { platform, status, step, message, context: scope }) });
-    if (view.status !== 'ready') return view;
-    await persistHookEnvironment(root, view, context.signal);
-    let execution = input.context;
-    const environment = toolchain.environment();
-    let configRoot: string | undefined;
-    if (execution?.provider === 'pi' && environment.BB_PI_BRIDGE_COMMAND) {
-      const owned = await inspectKimiPi(await profilePath(context.experimental_paths.dataDir, 'kimi-pi'), context.signal);
-      let args: unknown; try { args = JSON.parse(environment.BB_PI_BRIDGE_ARGS ?? '[]'); } catch { /* Unknown overrides are preserved. */ }
-      if (!owned.registration || owned.registration.command !== environment.BB_PI_BRIDGE_COMMAND ||
-        JSON.stringify(owned.registration.args) !== JSON.stringify(args) || owned.registration.agentDir !== environment.PI_CODING_AGENT_DIR)
-        return { ...view, status: 'idle' as const, message: 'Пользовательский профиль Pi сохранён. Не удалось подтвердить его launcher для установки Harness.' };
-      execution = { ...execution, executable: owned.registration.command, args: owned.registration.args };
-      configRoot = owned.registration.agentDir;
-    } else if (execution) configRoot = execution.provider === 'pi' ? environment.PI_CODING_AGENT_DIR
-      : execution.provider === 'codex' ? environment.CODEX_HOME : execution.provider === 'claude-code' ? environment.CLAUDE_CONFIG_DIR : undefined;
-    if (!execution?.executable || !input.cwd) return { ...view, status: 'idle' as const,
-      message: 'Компоненты компьютера проверены. Для проверки установленного Harness открой рабочий разговор.' };
-    try {
-      const target = { ...execution, executable: execution.executable, cwd: input.cwd, ...(configRoot ? { configRoot } : {}) };
-      const installed = await maintainHarness(target, { update: input.update, trust: input.trust, install: true }, context.signal,
-        { legacyPluginRoot: dirname(context.experimental_paths.dataDir), persistentRoot: standaloneRoot() });
-      if (!installed.pluginRoot) return { ...view, status: 'idle' as const, message: installed.message };
-      await onboardingContract(installed.pluginRoot);
-      await mkdir(context.experimental_paths.tempDir, { recursive: true, mode: 0o700 });
-      const probePath = join(context.experimental_paths.tempDir, 'hook-probe-' + hookProbe.sha256 + '.py');
-      try { await writeFile(probePath, hookProbe.source, { flag: 'wx', mode: 0o600 }); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || (await lstat(probePath)).isSymbolicLink()
-          || await readFile(probePath, 'utf8') !== hookProbe.source) throw error;
-      }
-      await new Promise<void>((resolve, reject) => {
-        const child = spawnNativeCommand(view.python!, [probePath,
-          '--plugin-root', installed.pluginRoot!, ...(view.bash ? ['--bash', view.bash] : []),
-          ...(process.platform === 'win32' && target.provider === 'codex' ? ['--powershell'] : []), ...(target.provider === 'pi' ? ['--pi'] : [])],
-        { env: { ...process.env, ...runtimeEnvironment(view) }, signal: context.signal, shell: false, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-        child.stdin.end(); child.stdout.resume();
-        const timer = setTimeout(() => child.kill(), 90_000);
-        child.once('error', () => { clearTimeout(timer); reject(new Error('Не удалось запустить проверку хуков.')); });
-        child.once('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error('Обработчики карты и учёта не прошли проверку. Проверь Python, PATH и установленный Harness.')); });
-      });
-      await writeFile(join(root, 'harness-status.json'), JSON.stringify({ scope: maintenanceScope(target), message: null }), { mode: 0o600 });
-      return { ...view, message: 'Компоненты, карта пространства и учёт скиллов проверены запуском.' };
-    } catch (error) { return { ...view, status: 'failed' as const, step: 'hooks', message: error instanceof Error ? error.message : 'Не удалось проверить Harness.' }; }
-  },
   async runtimePrepare(input, context) {
-    const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'runtime-preparation', context.signal);
-    const view = await prepareRuntime(root, context.signal, { ...input,
-      progress: ({ platform, status, step, message, context: scope }) => context.experimental_emitSignal('runtimeProgress', { platform, status, step, message, context: scope }) });
-    await persistHookEnvironment(root, view, context.signal); return view;
-  },
-  async runtimeInspect(input, context) {
-    const root = await profilePath(context.experimental_paths.dataDir, 'runtime-preparation');
-    const view = await inspectRuntime(root, input, context.signal);
-    try {
-      const path = join(root, 'harness-status.json'), info = await lstat(path);
-      if (info.isFile() && !info.isSymbolicLink() && info.size < 4096) {
-        const previous = JSON.parse(await readFile(path, 'utf8'));
-        if (typeof previous.message === 'string' && (!input || previous.scope === maintenanceScope(input))) view.operationError = previous.message;
-      }
-    } catch { /* Maintenance history never controls a launch. */ }
+    const { view } = await prepareComputerRuntime(context.experimental_paths.dataDir, context.signal, { ...input,
+      progress: ({ platform, status, step, message, context: scope }) => context.experimental_emitSignal('runtimeProgress', { platform, status, step, message, ...(scope ? { context: scope } : {}) }) });
     return view;
   },
-  async runtimeCancel(_, context) { return cancelRuntime(await profilePath(context.experimental_paths.dataDir, 'runtime-preparation')); },
-  async kimiPiNativePrerequisites(_, context) {
-    const result = await prepareRuntime(await prepareStandalonePath(context.experimental_paths.dataDir, 'runtime-preparation', context.signal), context.signal, {
-      context: { provider: 'pi', action: 'install', hooks: true },
-      progress: ({ platform, status, step, message, context: scope }) => context.experimental_emitSignal('runtimeProgress', { platform, status, step, message, context: scope }),
+  async runtimeInspect(input, context): Promise<RuntimeView> {
+    const root = await runtimePreparationPath();
+    const view = await inspectRuntime(root, input, context.signal, {
+      legacyRoot: join(context.experimental_paths.dataDir, 'runtime-preparation'),
     });
-    if (result.status !== 'ready') throw new Error(result.message);
-    return null;
+    if (!input && process.platform === 'win32' && view.python && !view.missing?.includes('python')) {
+      const path = Object.entries(toolchain.environment()).find(([name]) => name.toUpperCase() === 'PATH')?.[1] ?? '';
+      const normalize = (path: string) => win32.normalize(path.trim().replace(/^"|"$/g, '')).toLowerCase();
+      if (!path.split(';').some(entry => normalize(entry) === normalize(join(root, 'bin'))))
+        return { ...view, status: 'failed', step: 'python', missing: ['python', ...(view.missing ?? [])],
+          message: 'Общий запуск Python ещё не появился в PATH. Подготовь Python или перезапусти BB, если уже сделал это.' };
+    }
+    return view;
   },
-  async kimiPiNativeInspect(_, context) { return inspectNativeKimiPi(await profilePath(context.experimental_paths.dataDir, 'kimi-pi-native'), context.signal); },
-  piOpenRouterInspect(input, context) { return inspectPiOpenRouter(context.signal, input); },
-  piOpenRouterApply({ setup, environmentCredential, credentialNames }, context) {
-    return applyPiOpenRouter(setup, context.signal, { environmentCredential, credentialNames, tempDir: context.experimental_paths.tempDir });
+  async runtimeCancel() { return cancelRuntime(await runtimePreparationPath()); },
+  async resetHarnessPackage(input, context) { return resetPackage(input, context.signal); },
+  async resetPiSetup({ executable, externalKimi }, context): Promise<SetupResetResult[]> {
+    const env = stockPiEnvironment();
+    const { signal } = context;
+    if (!await piIdle(signal)) return [{ state: 'skipped', message: 'Закрой работающий Pi и повтори сброс.' }];
+    const directory = nativePiDirectory({ env: {} });
+    const results = await resetPiConfiguration(directory, signal, externalKimi || !!(env.KIMI_API_KEY || process.env.KIMI_API_KEY));
+    const pkg = executable
+      ? await resetPackage({ provider: 'pi', executable, configRoot: directory }, signal)
+      : { state: 'skipped' as const, message: 'Pi не найден. Сброс его пакета не подтверждён.' };
+    return [...results, pkg];
   },
-  piOpenRouterVerify(_, context) { return verifyPiOpenRouter(context.experimental_paths.tempDir, context.signal); },
+  async kimiPiNativeInspect(_, context) { return inspectNativeKimiPi(await profilePath(context.experimental_paths.dataDir, 'kimi-pi-native'), context.signal, { env: stockPiEnvironment() }); },
+  preparePiWorkspaceTrust({ root, allowGrant }, context) { return preparePiWorkspaceTrust(root, context.signal, allowGrant); },
+  piOpenRouterInspect(input, context) { return inspectPiOpenRouter(context.signal, { ...input, env: stockPiEnvironment() }); },
+  piOpenRouterApply({ setup, environmentCredential }, context) {
+    return applyPiOpenRouter(setup, context.signal, { environmentCredential, env: stockPiEnvironment() });
+  },
   async kimiPiNativePrepare({ apiKey, replaceKey, diagnosticId }, context) {
     const log = kimiDiagnostics(diagnosticId ?? randomUUID(), 'host', event => context.experimental_emitSignal('kimiDiagnostic', event));
-    const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-pi-native', context.signal);
-    return kimiStep(log, replaceKey ? 'key-replace' : 'prepare', () => prepareNativeKimiPi(root, apiKey, context.signal, log, { replaceKey }));
-  },
-  async kimiPiInspect(_, context) { return inspectKimiPi(await profilePath(context.experimental_paths.dataDir, 'kimi-pi'), context.signal); },
-  async kimiPiPrepare({ apiKey, replaceKey, diagnosticId }, context) {
-    const log = kimiDiagnostics(diagnosticId ?? randomUUID(), 'host', event => context.experimental_emitSignal('kimiDiagnostic', event));
-    const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-pi', context.signal);
-    return kimiStep(log, replaceKey ? 'key-replace' : 'prepare', () => prepareKimiPi(root, apiKey, context.signal, log, { replaceKey }));
+    const env = stockPiEnvironment();
+    const root = replaceKey ? await profilePath(context.experimental_paths.dataDir, 'kimi-pi-native')
+      : await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-pi-native', context.signal);
+    return kimiStep(log, replaceKey ? 'key-replace' : 'prepare', () => prepareNativeKimiPi(root, apiKey, context.signal, log, { replaceKey, env }));
   },
   async kimiInspect(_, context) { return inspectMigratedKimi(await profilePath(context.experimental_paths.dataDir, 'kimi-cc'), join(context.experimental_paths.dataDir, 'kimi-cc'), context.signal); },
   async kimiPrepare({ apiKey, diagnosticId }, context) {
     const log = kimiDiagnostics(diagnosticId ?? randomUUID(), 'host', event => context.experimental_emitSignal('kimiDiagnostic', event));
     const root = await prepareStandalonePath(context.experimental_paths.dataDir, 'kimi-cc', context.signal);
-    const runtimeRoot = await prepareStandalonePath(context.experimental_paths.dataDir, 'runtime-preparation', context.signal);
+    const runtimeRoot = await runtimePreparationPath();
     try { return await kimiStep(log, 'prepare', () => prepareKimi(root, apiKey, context.signal, log, {
       ensureRuntime: (profileRoot, signal) => prepareKimiRuntime(runtimeRoot, profileRoot, signal, {
         progress: ({ platform, status, step, message, context: scope }) => context.experimental_emitSignal('runtimeProgress', { platform, status, step, message, context: scope }),
@@ -148,19 +120,34 @@ export default experimental_defineHostEntry({ contract: browserContract, experim
     return checkInstalledCodexHooks(receipt, context.signal, dirname(context.experimental_paths.dataDir));
   },
   async automaticHooks(input, context) { return nativeHookAutomatic(input, context.signal); },
+  async setupHarness({ provider, executable, args, install }, context): Promise<SetupPackageResult> {
+    const { dataDir } = context.experimental_paths;
+    const { signal } = context;
+    if (provider === 'pi') stockPiEnvironment();
+    const target = { provider, executable, args, cwd: homedir() };
+    const inspect = () => maintainHarness(target, { install: false, update: false, trust: false }, signal);
+    const result = await inspect();
+    if (result.state !== 'skipped') return { state: 'installed', message: 'Пакет svaib установлен.' };
+    if (provider === 'pi' && result.reason === 'damaged')
+      return { state: 'blocked', message: 'В Pi найден неполный пакет svaib. Мастер не менял существующую установку.' };
+    if (!result.reason) return { state: 'blocked', message: result.message };
+    if (!install) return { state: 'missing', message: result.message };
+    const { view } = await prepareComputerRuntime(dataDir, signal, {
+      context: { provider, action: 'setup', hooks: false, packageGit: true },
+    });
+    if (view.status !== 'ready') return { state: 'blocked', message: view.message };
+    const env = toolchain.environment();
+    const path = Object.entries(env).find(([name]) => name.toUpperCase() === 'PATH')?.[1] ?? '';
+    const runtimeEnv = view.git ? { PATH: dirname(view.git) + (process.platform === 'win32' ? ';' : ':') + path } : undefined;
+    const applied = await maintainHarness(target, { install: true, update: result.reason === 'damaged', trust: false }, signal, { runtimeEnv });
+    if (applied.state === 'skipped') return { state: applied.reason ? 'missing' : 'blocked', message: applied.message };
+    const checked = await inspect();
+    return checked.state !== 'skipped' ? { state: 'installed', message: 'Пакет svaib установлен.' }
+      : { state: checked.reason ? 'missing' : 'blocked', message: checked.message };
+  },
   async harnessMaintain({ target, options }, context) {
-    const root = await profilePath(context.experimental_paths.dataDir, 'runtime-preparation');
-    const record = async (message: string | null) => {
-      await writeFile(join(root, 'harness-status.json'), JSON.stringify({ scope: maintenanceScope(target), message }), { mode: 0o600 }).catch(() => {});
-    };
-    try {
-      const result = await maintainHarness(target, options, context.signal,
-        { legacyPluginRoot: dirname(context.experimental_paths.dataDir), persistentRoot: standaloneRoot() });
-      if (result.pluginRoot) await onboardingContract(result.pluginRoot);
-      await record(result.state === 'skipped' ? result.message : null); return result;
-    } catch (error) {
-      await record(error instanceof Error ? error.message.slice(0, 1000) : 'Не удалось проверить Harness. Повтори подготовку.'); throw error;
-    }
+    return maintainHarness(target, options, context.signal,
+      { legacyPluginRoot: dirname(context.experimental_paths.dataDir), persistentRoot: standaloneRoot() });
   },
   async openLogin({ url }) {
     const configured = process.env.BROWSER;

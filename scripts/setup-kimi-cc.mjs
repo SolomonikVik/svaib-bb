@@ -368,7 +368,7 @@ async function sameOrNew(path, content, atomic = false) {
   }
 }
 
-function launcherSource(root, legacy = false, previous = false, agentPolicy = true, standalone = true) {
+function launcherSource(root, legacy = false, previous = false, agentPolicy = true, legacyEnvironment = false) {
   const adapterDir = join(root, 'runtime', 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist');
   return `import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -391,7 +391,7 @@ if (process.argv.includes('--list-models')) {
 } else {
   const apiKey = JSON.parse(readFileSync(join(root, 'credentials.json'), 'utf8')).apiKey;
   const settings = JSON.parse(readFileSync(join(root, 'claude', 'settings.json'), 'utf8'));
-  ${standalone ? `let prepared = {};
+  ${legacyEnvironment ? `let prepared = {};
   try {
     const saved = JSON.parse(readFileSync(join(root, '..', 'runtime-preparation', 'environment.json'), 'utf8'));
     for (const name of ['SVAIB_PYTHON', 'PATH', 'CLAUDE_CODE_GIT_BASH_PATH']) if (typeof saved[name] === 'string') prepared[name] = saved[name];
@@ -473,10 +473,8 @@ export async function validateProvision(root) {
     }
     const known = name === 'claude/settings.json' ? !!catalog || generatedSettings(ownedSettings, Object.keys(settingsAdditions).length > 0)
       : actual === before || actual === after || actual === interim || name === 'launch.mjs'
-        && ([true, 'context'].some(previous => actual === launcherSource(root, false, previous))
-          || actual === launcherSource(root, false, false, false)
-          || [true, false].some(legacy => [true, false, 'context'].some(previous => [true, false].some(policy =>
-            actual === launcherSource(root, legacy, previous, policy, false)))));
+        && [true, false].some(legacy => [true, false, 'context'].some(previous => [true, false].some(policy =>
+          [true, false].some(oldEnvironment => actual === launcherSource(root, legacy, previous, policy, oldEnvironment)))));
     if (!known) throw new Error('Профиль настройки изменён. Существующие файлы сохранены.');
     if (name === 'claude/settings.json') continue;
     if (actual !== after) pending.push([name, after]);

@@ -173,8 +173,12 @@ def run_bb(tool, registry, target, expected, previous_bundles, build_attempts, n
             for field, name in (("jsUrl", "app.js"), ("cssUrl", "app.css")):
                 with urllib.request.urlopen(url + app[field], timeout=10) as response:
                     assert response.read() == bundles[name], name
+            # The synthetic predecessor shares the candidate's RPC contract.
+            # Historical tags predate the unified setup wizard's null input.
+            contract_version = target["version"] if version == "0.0.0" else version
+            legacy = tuple(map(int, contract_version.split("."))) < (0, 15, 0)
             request = root / "status.json"
-            request.write_text('{"threadId":null}')
+            request.write_text(json.dumps({"threadId": None} if legacy else None))
             reply = cmd("plugin", "rpc", "call", "svaib-workplace", "computerStatus",
                         "--input-file", str(request))
             status = reply.get("result", reply)

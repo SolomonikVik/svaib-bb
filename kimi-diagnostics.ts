@@ -23,7 +23,7 @@ export const kimiDiagnosticSchema = z.object({
   modelCount: z.number().int().nonnegative().max(129).optional(),
   longModelCount: z.number().int().nonnegative().max(129).optional(),
   profile: z.enum(['absent', 'partial', 'ready', 'blocked']).optional(),
-  stage: z.enum(['intro', 'node', 'key', 'installing', 'registration', 'restart', 'verify', 'complete', 'blocked']).optional(),
+  stage: z.enum(['intro', 'harness', 'key', 'installing', 'registration', 'restart', 'complete', 'blocked']).optional(),
   phase: z.enum(['components', 'access', 'check']).nullable().optional(),
   errorCode: z.enum(KIMI_ERROR_CODES).optional(),
   errorCodeSource: z.enum(['code', 'detail']).optional(),

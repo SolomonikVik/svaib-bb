@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { kimiHostMethods } from '../kimi-contract';
 import { kimiPiHostMethods } from '../kimi-pi-contract';
 import { piOpenRouterHostMethods } from '../pi-openrouter-contract';
+import { piTrustStateSchema } from '../pi-workspace-trust-contract';
+import { setupPackageInput, setupPackageResult, setupResetResult } from '../runtime-settings-contract';
 import { runtimeViewSchema, runtimeContextSchema } from '../runtime-contract';
 
 const hookInput = z.object({ executable: z.string().min(1), cwd: z.string().min(1) }).strict();
@@ -11,18 +13,22 @@ const hookReview = z.object({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/), h
 }).strict()).min(1).max(128) }).strict();
 
 export const browserContract = defineRpcContract({
-  computerPrepare: { input: z.object({ context: runtimeContextSchema.nullable(), cwd: z.string().nullable(),
-    update: z.boolean(), trust: z.boolean() }).strict(), output: runtimeViewSchema },
+  setupHarness: { input: setupPackageInput.extend({ executable: z.string().min(1), args: z.array(z.string()).max(64).optional() }).strict(), output: setupPackageResult },
   harnessMaintain: { input: z.object({ target: z.object({ provider: runtimeContextSchema.shape.provider,
     executable: z.string().min(1), args: z.array(z.string()).max(64).optional(), cwd: z.string().min(1), configRoot: z.string().optional() }).strict(),
     options: z.object({ install: z.boolean(), update: z.boolean(), trust: z.boolean() }).strict() }).strict(),
-    output: z.object({ state: z.enum(['installed', 'updated', 'checked', 'unchanged', 'skipped']), message: z.string(), version: z.string().optional(), pluginRoot: z.string().optional() }).strict() },
-  runtimePrepare: { input: z.object({ context: runtimeContextSchema.optional(), retry: z.boolean().optional(), portableNode: z.boolean().optional() }).strict(), output: runtimeViewSchema },
+    output: z.object({ state: z.enum(['installed', 'updated', 'checked', 'unchanged', 'skipped', 'removed']), message: z.string(), version: z.string().optional(), pluginRoot: z.string().optional(), reason: z.enum(['not-installed', 'damaged']).optional() }).strict() },
+  resetHarnessPackage: { input: z.object({ provider: runtimeContextSchema.shape.provider.exclude(['pi']),
+    executable: z.string().min(1), args: z.array(z.string()).max(64).optional() }).strict(), output: setupResetResult },
+  resetPiSetup: { input: z.object({ executable: z.string().min(1).nullable(), externalKimi: z.boolean() }).strict(),
+    output: z.array(setupResetResult) },
+  runtimePrepare: { input: z.object({ context: runtimeContextSchema.optional(), portableNode: z.boolean().optional() }).strict(), output: runtimeViewSchema },
   runtimeInspect: { input: runtimeContextSchema.nullable(), output: runtimeViewSchema },
   runtimeCancel: { input: z.null(), output: runtimeViewSchema },
   ...kimiHostMethods,
   ...kimiPiHostMethods,
   ...piOpenRouterHostMethods,
+  preparePiWorkspaceTrust: { input: z.object({ root: z.string().min(1), allowGrant: z.boolean() }).strict(), output: piTrustStateSchema },
   // The receipt only skips work. Only the host can identify the profile and approve a hook.
   checkInstalledCodexHooks: { input: z.string().regex(/^[0-9a-f]{64}$/).nullable(), output: z.object({ root: z.string().min(1), stamp: z.string().regex(/^[0-9a-f]{64}$/) }).strict().nullable() },
   automaticHooks: { input: hookInput, output: hookReview.extend({ changed: z.boolean() }).strict() },

@@ -57,12 +57,12 @@ export async function inspectKimi(root: string, signal: AbortSignal): Promise<Ki
     }
     const agent = kimiAgentSchema.parse(JSON.parse(await readFile(join(root, 'bb-agent.json'), 'utf8')));
     if (![false, true, 'catalog' as const].some(legacy => JSON.stringify(agent) === JSON.stringify(registration(root, owner.nodeExecutable, legacy)))) throw new Error();
-    let verifyModels: string[] = [];
     try {
-      const { catalog } = await validateProvision(root);
-      verifyModels = catalog.models.filter(model => !model.retired).map(model => model.id + (model.context >= 1_000_000 ? '[1m]' : ''));
+      const { snapshots } = await validateProvision(root);
+      const needsLauncherRefresh = snapshots.some(([name, content]) => name === 'launch.mjs'
+        && content?.includes("'runtime-preparation', 'environment.json'"));
+      return { ...base, profile: 'ready' as const, agent, ...(needsLauncherRefresh ? { needsLauncherRefresh } : {}) };
     } catch { return { ...base, profile: 'partial' as const, agent: ownedAgent }; }
-    return { ...base, profile: 'ready' as const, agent, verifyModels };
   } catch { return { ...base, profile: owned ? 'partial' as const : 'blocked' as const, agent: ownedAgent }; }
 }
 

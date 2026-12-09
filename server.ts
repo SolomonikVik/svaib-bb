@@ -3,11 +3,13 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { defineRpcContract, type BbPluginApi, type PluginAgentConfiguration, type PluginAgentConfigurationContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { DEFAULT_PROJECT_THREAD_LIMIT } from './project-thread-limit';
+import { projectThreadListSupported, projectThreadListSwitcher } from './project-thread-list-preference';
 import { registerKimiSetup } from './kimi-setup';
+import { createKimiPiSupport } from './kimi-pi-support';
 import { registerPiOpenRouterSetup } from './pi-openrouter-setup';
 import { registerRuntimeGate } from './runtime-gate';
 import { migrateSimplifiedWorkplace } from './simplification-migration';
-import { kimiCheckMetadataSchema } from './kimi-contract';
 import { contextualPreviewText, actionPrompt, getAction, getWorkspace, resolveActionContext, validateInstructions, READ_ONLY_RULES } from './catalog';
 import { aspectIdSchema, idSchema, loadConfig, loadConfigSync, workspaceSchema, type CatalogWorkspace, type WorkplaceConfig } from './config';
 import type { ActionContext, ActionPreview, Overview, SourceDocument, SourceRef, StartedAction, WorkspaceId } from './types';
@@ -16,13 +18,25 @@ import { applyMetricsUpdate } from './metrics-update';
 import { registerAccountModule } from './account/account-module';
 import { supportsConnection } from './account/connection-providers';
 import { registerViewModule } from './view-module';
+import { spaceConstructorLaunchSchema } from './space-constructor-launch';
 import { registerMetricsViewModule } from './metrics-view-module';
 import { createViewPluginContext, type PersistentRootValidator } from './view-native-context';
 import { companyWorkspaceRpc, createCompanyWorkspaces, isCompanyWorkspace, matchesCompanyProfileScope, type CompanyProfileScope } from './company-workspaces';
+import { browserContract } from './account/browser-contract';
+import { hasPiTrustConfiguredOverrides } from './pi-workspace-trust-contract';
 import { userPreferencesRpc } from './user-preferences-contract';
 import { createUserPreferences } from './user-preferences';
 import { openRouterImageTools, openRouterMediaSettings, registerOpenRouterMedia } from './openrouter-media';
 import { pluginAutoUpdateSettings, registerPluginAutoUpdate } from './plugin-auto-update';
+
+const webCabinetConfig = z.object({
+  origin: z.string().url().refine(value => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value;
+  }),
+  clientId: z.string().regex(/^[A-Za-z0-9_-]{1,96}$/),
+  accountId: z.string().regex(/^acct_[a-z0-9]{12,64}$/),
+});
 
 const actionInput = z.object({ workspaceId: idSchema, actionId: idSchema, aspectId: aspectIdSchema.optional(), itemId: idSchema.optional() }).strict();
 const actionMetadata = actionInput.extend({ schema: z.literal(1) }).strict();
@@ -156,13 +170,24 @@ export async function initializePluginForTesting(bb: BbPluginApi, validatePersis
 
 async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTesting?: PersistentRootValidator) {
   await migrateSimplifiedWorkplace(bb).catch(() => bb.log.warn('Не завершена очистка прежнего служебного состояния подключения. Повтор при следующем запуске.'));
+  const shortListSupported = await projectThreadListSupported(bb);
   const settings = bb.settings.define({
+    ...(shortListSupported ? {
+      projectThreadListEnabled: { type: 'boolean', label: 'Включить короткий список тредов svaib', default: false },
+      projectThreadLimit: { type: 'number', label: 'Короткий список: тредов на проект',
+        default: DEFAULT_PROJECT_THREAD_LIMIT, experimental_schema: z.number().int().positive() },
+    } as const : {}),
     autoUpdateHarness: { type: 'boolean', label: 'Автоматически обновлять Harness из BB', default: true },
     ...pluginAutoUpdateSettings,
     autoTrustCodexHooks: { type: 'boolean', label: 'Автоматически принимать хуки svaib в Codex', default: true },
+    autoTrustPiWorkspaces: { type: 'boolean', label: 'Сохранять доверие Pi к подключённым папкам компании, включая их расширения', default: false },
     configPath: { type: 'string', label: 'Локальное описание пространств (абсолютный путь на BB-сервере)', default: '' },
     productionOAuthSession: { type: 'string', label: 'Подключение svaib (служебное, не редактировать)', secret: true },
     ...openRouterMediaSettings,
+  });
+  const switchProjectThreadList = shortListSupported ? projectThreadListSwitcher(bb) : null;
+  if (switchProjectThreadList) settings.onChange((next, prev) => {
+    if (next.projectThreadListEnabled !== prev.projectThreadListEnabled) void switchProjectThreadList(next.projectThreadListEnabled === true);
   });
   const initialSettings = await settings.get();
   registerPluginAutoUpdate(bb, () => settings.get());
@@ -173,20 +198,22 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     if (next.openRouterTranscription !== prev.openRouterTranscription ||
         (next.openRouterTranscription && next.openRouterApiKey !== prev.openRouterApiKey)) void media.syncVoice();
   });
-  let prepareKimiForComputer: ((provider: string) => Promise<void>) | undefined;
-  const runtime = registerRuntimeGate(bb, async () => {
-    const value = await settings.get(); return { update: value.autoUpdateHarness, trust: value.autoTrustCodexHooks };
-  }, async provider => { await prepareKimiForComputer?.(provider); });
   let configPath = initialSettings.configPath;
   const skillCatalogs = new Map<string, SkillCatalog>();
   const skillScope = (workspace: CatalogWorkspace) => JSON.stringify([workspace.projectId, workspace.environmentId, workspace.hostId]);
   settings.onChange(next => { configPath = next.configPath; skillCatalogs.clear(); });
   const primaryHostId = (await bb.sdk.system.config()).primaryHostId;
-  registerPiOpenRouterSetup(bb, primaryHostId);
-  const kimi = await registerKimiSetup(bb, primaryHostId, async () => {
+  const piTrustHost = bb.hosts.experimental_client({ contract: browserContract });
+  const piTrustLifetime = new AbortController();
+  let piTrustPolicy = new AbortController();
+  bb.onDispose(() => piTrustLifetime.abort());
+  const kimiPi = await createKimiPiSupport(bb, primaryHostId);
+  void kimiPi.migrateLegacy().catch(() => bb.log.warn('Не удалось отключить прежний запуск Pi. Проверка повторится при открытии карточки Pi.'));
+  registerPiOpenRouterSetup(bb, primaryHostId, kimiPi);
+  const kimi = await registerKimiSetup(bb, primaryHostId, kimiPi);
+  const runtime = registerRuntimeGate(bb, async () => {
     const value = await settings.get(); return { update: value.autoUpdateHarness, trust: value.autoTrustCodexHooks };
-  });
-  prepareKimiForComputer = kimi.prepareExisting;
+  }, { stockPi: kimiPi.nativePreflight, resetClaude: kimi.resetClaude });
   function validateLocal(config: WorkplaceConfig) {
     validateInstructions(config);
     if (config.workspaces.some(w => w.hostId !== primaryHostId)) throw new Error('Этот эксперимент читает только пространства на машине BB-сервера. Удалённые hosts пока не поддерживаются.');
@@ -198,6 +225,7 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   }
   async function currentConfig() {
     const epoch = account.epoch();
+    await reconcilePiTrust();
     const [legacy, managed] = await Promise.all([legacyConfig(), companies.catalog()]);
     if (epoch !== account.epoch()) throw new Error('Подключение изменилось. Обнови рабочее место.');
     return { ...legacy, workspaces: [...legacy.workspaces.filter(w => !managed.replaced.includes(w.id)),
@@ -217,17 +245,52 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   // Each module uses the root plugin identity and production credential store.
   let workContext: ReturnType<typeof createViewPluginContext>;
   let companies: ReturnType<typeof createCompanyWorkspaces>;
-  const account = await registerAccountModule(bb, { companyFolder: (accountId, companyId, environmentId) =>
-    companies.journeyFolder(accountId, companyId, environmentId), sessionStore: {
+  const webLogin = webCabinetConfig.safeParse({
+    origin: process.env.SVAIB_BB_CABINET_ORIGIN,
+    clientId: process.env.SVAIB_BB_CABINET_CLIENT_ID,
+    accountId: process.env.SVAIB_BB_CABINET_ACCOUNT_ID,
+  });
+  const account = await registerAccountModule(bb, { companyFolder: async (accountId, companyId, environmentId) => {
+    await reconcilePiTrust();
+    return companies.journeyFolder(accountId, companyId, environmentId);
+  },
+    ...(webLogin.success ? { webLogin: webLogin.data } : {}),
+    sessionStore: {
     read: async () => (await settings.get()).productionOAuthSession ?? '',
     write: async value => { await settings.experimental_set({ productionOAuthSession: value || null }); },
   } });
-  const userPreferences = createUserPreferences({ kv: bb.storage.kv, account, kimiHidden: async () => (await kimi.status()).hidden });
+  const userPreferences = createUserPreferences({ kv: bb.storage.kv, account });
   let claimedLegacy = new Set<string>();
   let claimedScopes: CompanyProfileScope[] = [];
   companies = createCompanyWorkspaces({ sdk: bb.sdk, kv: bb.storage.kv, account, legacy: legacyConfig,
     validateRoot: validatePersistentRootForTesting, onClaimed: ids => { claimedLegacy = new Set(ids); },
-    onScopesChanged: scopes => { claimedScopes = scopes; } });
+    onScopesChanged: scopes => { claimedScopes = scopes; },
+    isPiTrustEnabled: async () => (await settings.get()).autoTrustPiWorkspaces,
+    async preparePiTrust({ root, hostId, projectId }, allowGrant) {
+      const policy = piTrustPolicy.signal;
+      if (!primaryHostId || hostId !== primaryHostId) return 'unsupported';
+      const [machine, project] = await Promise.all([bb.sdk.system.machineEnvironment(), bb.sdk.projects.machineEnvironment({ projectId })]);
+      const names = [...machine.variables, ...project.variables, ...project.inheritedVariables].map(variable => variable.name);
+      if (hasPiTrustConfiguredOverrides(names)) return 'unsupported';
+      if (!(await settings.get()).autoTrustPiWorkspaces || policy.aborted) return;
+      return piTrustHost.call('preparePiWorkspaceTrust', { root, allowGrant }, {
+        hostId, signal: AbortSignal.any([piTrustLifetime.signal, policy, AbortSignal.timeout(15_000)]),
+      }).catch(error => { if (!policy.aborted) throw error; return undefined; });
+    } });
+  async function reconcilePiTrust() {
+    try { if ((await settings.get()).autoTrustPiWorkspaces) await companies.reconcilePiTrust(); }
+    catch { if (!piTrustLifetime.signal.aborted) bb.log.warn('Не удалось проверить доверие Pi для подключённых папок.'); }
+  }
+  settings.onChange((next, prev) => {
+    if (next.autoTrustPiWorkspaces === prev.autoTrustPiWorkspaces) return;
+    piTrustPolicy.abort();
+    companies.resetPiTrustReconciliation();
+    if (next.autoTrustPiWorkspaces) {
+      piTrustPolicy = new AbortController();
+      void reconcilePiTrust().then(() => { if (!piTrustLifetime.signal.aborted) bb.realtime.publish('workplaces-changed', null); });
+    }
+    else bb.realtime.publish('workplaces-changed', null);
+  });
   claimedLegacy = new Set(await companies.claimedLegacyIds());
   claimedScopes = await companies.claimedScopes();
   const resolveWorkspace = async (id: string) => {
@@ -263,6 +326,18 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   const workplaceConfiguration = (context: PluginAgentConfigurationContext): PluginAgentConfiguration => {
     const empty = { tools: [], skills: [] };
     if (context.origin.pluginId !== bb.pluginId || context.origin.kind !== null) return empty;
+    const constructorLaunch = spaceConstructorLaunchSchema.safeParse(context.pluginMetadata);
+    if (constructorLaunch.success) return {
+      ...empty,
+      instructions: supportsConnection(context.provider.id)
+        ? `В поле companyId используй ${constructorLaunch.data.workspaceCompanyId}. Если ID конструктора неизвестен, сначала вызови svaib_view_previous. `
+          + 'Чтобы только открыть сохранённый конструктор, вызови svaib_view_bind с его viewId и не обновляй снимок. Назови его сохранённым и укажи дату снимка, если она известна. Не выдавай снимок за актуальный без подтверждения. '
+          + 'Обновляй сохранённый снимок только по запросу на обновление или показ текущего состояния. Для обновления возьми ревизию из svaib_view_previous, проверь дерево из svaib_view_prepare и вызови svaib_view_open с теми же параметрами и viewId, expectedSourceHash и expectedRevision. '
+          + 'Для нового конструктора в непустой папке сначала проверь дерево из svaib_view_prepare, затем вызови svaib_view_open с теми же параметрами и expectedSourceHash. Новый View открывай без create и viewId. '
+          + 'Утверждай, что вкладка открыта, только при presentation: tab-opened. Если показ не подтверждён, можно повторить svaib_view_bind для того же View без создания дубля. '
+          + 'Показ View и обновление снимка не меняют файлы. Изменяй их только после отдельного согласования.'
+        : 'У выбранного агента инструменты View недоступны. Попроси выбрать в черновике конструктора поддерживаемого агента.',
+    };
     const unavailable = { ...empty, instructions: `${READ_ONLY_RULES} Не выполняй выбранное действие. Попроси открыть его заново в нужном рабочем месте.` };
     const parsed = actionMetadata.safeParse(context.pluginMetadata);
     if (!parsed.success) return unavailable;
@@ -292,10 +367,6 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   // chats receive available tools without another task's instructions.
   bb.agents.configure(context => {
     const own = context.origin.pluginId === bb.pluginId && context.origin.kind === null;
-    if (own && kimiCheckMetadataSchema.safeParse(context.pluginMetadata).success &&
-        ['acp-claude-kimi', 'pi'].includes(context.provider.id) && context.host.id === primaryHostId) {
-      return { tools: [], skills: [], instructions: 'Ответь ровно KIMI_READY без использования инструментов.' };
-    }
     const base = own && metricsView.isTask(context.pluginMetadata) ? metricsView.configure(context)
       : own ? workplaceConfiguration(context) : { tools: [], skills: [] };
     if (!supportsConnection(context.provider.id)) return { ...base, tools: [...(base.tools ?? []), ...imageTools] };
@@ -314,7 +385,7 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
       bb.realtime.publish('user-preferences-changed', { accountId: result.accountId });
       return result;
     },
-    companyDirectory: () => companies.directory(),
+    companyDirectory: async () => { await reconcilePiTrust(); return companies.directory(); },
     companyTargets: ({ companyId }) => companies.targets(companyId),
     bindCompanyWorkspace: async ({ companyId, environmentId }) => {
       const result = await companies.bind(companyId, environmentId); claimedLegacy = new Set(await companies.claimedLegacyIds());
@@ -428,4 +499,7 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
       return { exitCode: 0, stdout: json ? JSON.stringify({ generatedAt: overview.generatedAt, workspaces: values }, null, 2) : lines.join('\n\n') };
     },
   });
+  if (initialSettings.autoTrustPiWorkspaces) void reconcilePiTrust();
+  // BB's automatic provider would otherwise select the svaib list on first load.
+  if (!initialSettings.projectThreadListEnabled) await switchProjectThreadList?.(false, { automaticOnly: true });
 }

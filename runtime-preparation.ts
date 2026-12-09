@@ -1,5 +1,5 @@
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, lstat, writeFile, chmod } from 'node:fs/promises';
-import { join, win32, delimiter, isAbsolute, dirname, basename } from 'node:path';
+import { mkdir, readFile, readdir, lstat, writeFile } from 'node:fs/promises';
+import { join, win32, isAbsolute, dirname, basename } from 'node:path';
 import { experimental_hostToolchain as toolchain } from '@get-bb/plugin-sdk/process';
 import { ensureWindowsNode, discoverWindowsNode, runWindowsNodeCommand, type WindowsNode } from './windows-node';
 import { verifyKimiRuntime } from './kimi-runtime-diagnostics';
@@ -8,37 +8,33 @@ import { ensureKimiRuntime } from './kimi-runtime';
 import { runtimeViewSchema, requirementsFor, type RuntimeView, type RuntimeContext, type RuntimeRequirement } from './runtime-contract';
 export { runtimeViewSchema, type RuntimeView } from './runtime-contract';
 
-const jobs = new Map<string, Promise<RuntimeView>>();
-const cancellations = new Map<string, AbortController>();
-const scopes = new Map<string, string>();
+const jobs = new Map<string, { scope: string; result: Promise<RuntimeView>; cancel: AbortController }>();
 const variable = (env: NodeJS.ProcessEnv, name: string) => Object.entries(env).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
 const safeResolve = (name: string) => { try { return toolchain.resolve(name); } catch { return null; } };
-export const runtimeEnvironment = (view: RuntimeView): NodeJS.ProcessEnv => view.status === 'ready' && view.python ? {
-  SVAIB_PYTHON: view.python, ...(view.bash ? { CLAUDE_CODE_GIT_BASH_PATH: view.bash } : {}), ...(view.path ? { PATH: view.path } : {}),
-} : {};
-
-/** Legacy status is operation history and discovery hints, never readiness evidence. */
-async function readStatus(root: string): Promise<RuntimeView | null> {
-  try { return runtimeViewSchema.parse(JSON.parse(await readFile(join(root, 'status.json'), 'utf8'))); } catch { return null; }
+// Read an old installation hint during upgrades; never use it as proof.
+async function savedPython(root: string) {
+  for (const [name, key] of [['environment.json', 'SVAIB_PYTHON'], ['status.json', 'python']]) {
+    try {
+      const value = JSON.parse(await readFile(join(root, name), 'utf8'))?.[key];
+      if (typeof value === 'string' && win32.isAbsolute(value)) return value;
+    } catch { /* Not prepared by the older version. */ }
+  }
 }
 export type RuntimePreparationOptions = {
   platform?: string; env?: NodeJS.ProcessEnv; resolve?: typeof safeResolve; run?: typeof runWindowsNodeCommand;
   refresh?: () => Promise<void>; node?: (signal: AbortSignal) => Promise<WindowsNode | null>;
   discoverNode?: (signal: AbortSignal) => Promise<WindowsNode | null>;
-  portable?: (signal: AbortSignal) => Promise<WindowsNode>; retry?: boolean; portableNode?: boolean;
-  context?: RuntimeContext; progress?: (view: RuntimeView) => void;
-  /** Deterministic fixture boundary under the claim; never accepted by host RPC. */
-  beforeStaleLockTakeover?: () => Promise<void>;
+  portable?: (signal: AbortSignal) => Promise<WindowsNode>; portableNode?: boolean;
+  context?: RuntimeContext; legacyRoot?: string; progress?: (view: RuntimeView) => void;
 };
 const pythonCode = "import sys,json;assert sys.version_info >= (3,10);print(json.dumps({'executable':sys.executable,'version':sys.version.split()[0]}))";
-const legacyInstallerSteps = new Set(['node', 'Python', 'python', 'Git for Windows с Git Bash', 'Git', 'git']);
-const unfinishedInstaller = (view: RuntimeView | null) => !!view && (view.installerUncertain === true || view.step === 'cleanup'
-  || (view.installerUncertain === undefined && view.status === 'preparing' && legacyInstallerSteps.has(view.step)));
-const fenceRepair = (view: RuntimeView, context?: RuntimeContext): RuntimeView => view.installerUncertain
-  && !(view.status === 'ready' && context?.action === 'dispatch')
-  ? { ...view, status: 'failed', step: 'cleanup', message: 'Завершение установщика не подтверждено. Второй установщик не запущен. Проверь завершение процесса в Windows.' }
-  : view;
-
+function pythonOutput(output: string | null): { executable: string; version: string } | undefined {
+  try {
+    const value = JSON.parse(output ?? 'null');
+    if (typeof value?.executable === 'string' && typeof value.version === 'string') return value;
+  } catch { /* Not Python's response. */ }
+}
+const windowsPath = (path: string) => win32.normalize(path).toLowerCase();
 /** Safe factual probe. Does not install, write shims/status, or ask a model. */
 export async function inspectRuntime(root: string, context: RuntimeContext | null = null,
   signal: AbortSignal = new AbortController().signal, options: RuntimePreparationOptions = {}): Promise<RuntimeView> {
@@ -46,20 +42,16 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
   await (options.refresh ?? (() => toolchain.refresh()))().catch(() => { signal.throwIfAborted(); });
   const platform = options.platform ?? process.platform, env = options.env ?? toolchain.environment();
   const resolve = options.resolve ?? safeResolve, run = options.run ?? runWindowsNodeCommand;
-  const previous = await readStatus(root), requirements = requirementsFor(context, platform);
+  const requirements = requirementsFor(context, platform);
   const view: RuntimeView = { platform, status: 'idle', step: 'probe', message: 'Проверяю компоненты компьютера.',
-    requirements, missing: [], versions: {}, ...(context ? { context } : {}),
-    ...(previous?.status === 'failed' ? { operationError: previous.message } : {}),
-    ...(unfinishedInstaller(previous) ? { installerUncertain: true } : {}) };
-  const bin = join(root, 'bin');
-  // Reuse only existing owned launchers, never a saved ready/failed verdict.
-  const shim = platform === 'win32' ? join(bin, 'python3.cmd') : join(bin, 'python3');
-  let hasShim = false; try { hasShim = (await lstat(shim)).isFile() && !(await lstat(bin)).isSymbolicLink(); } catch { /* no repair yet */ }
-  const path = variable(env, 'PATH') ?? '';
+    requirements, missing: [], versions: {}, ...(context ? { context } : {}) };
+  const bin = join(root, 'bin'), shim = join(bin, 'python3.cmd');
+  const isFile = (path: string) => lstat(path).then(info => info.isFile(), () => false);
+  const hasShim = platform === 'win32' && await isFile(shim);
   const probeEnv = { ...env };
   if (hasShim) {
     for (const key of Object.keys(probeEnv)) if (key.toLowerCase() === 'path') delete probeEnv[key];
-    view.path = [...new Set([bin, ...path.split(platform === 'win32' ? ';' : delimiter)])].join(platform === 'win32' ? ';' : delimiter); probeEnv.PATH = view.path;
+    probeEnv.PATH = [bin, variable(env, 'PATH') ?? ''].join(';');
   }
   async function probe(executable: string | null | undefined, args: string[], pattern: RegExp) {
     if (!executable || (platform === 'win32' && /[\\/]WindowsApps[\\/]/i.test(executable))) return null;
@@ -68,8 +60,14 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
     } catch { signal.throwIfAborted(); return null; }
   }
   function missing(requirement: RuntimeRequirement) { if (!view.missing!.includes(requirement)) view.missing!.push(requirement); }
+  function usesSelectedPython(output: string | null) {
+    const actual = pythonOutput(output)?.executable;
+    return actual && view.python && windowsPath(actual) === windowsPath(view.python);
+  }
   if (requirements.includes('python')) {
-    const candidates = [env.SVAIB_PYTHON, previous?.python, resolve('python3'), resolve('python.exe'), resolve('python')];
+    const candidates = platform === 'win32'
+      ? [variable(env, 'SVAIB_PYTHON'), await savedPython(root), options.legacyRoot && await savedPython(options.legacyRoot), resolve('python.exe'), resolve('python3')]
+      : [resolve('python3')];
     if (platform === 'win32') {
       const answer = await probe(resolve('py.exe'), ['-3', '-c', 'import sys;print(sys.executable)'], /\S/); if (answer) candidates.push(answer);
       for (const parent of [variable(env, 'LOCALAPPDATA') && win32.join(variable(env, 'LOCALAPPDATA')!, 'Programs', 'Python'), variable(env, 'ProgramFiles')]) {
@@ -78,32 +76,33 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
       }
     }
     for (const candidate of [...new Set(candidates)]) {
-      const result = await probe(candidate, ['-c', pythonCode], /^\{/); if (!result) continue;
-      try { const answer = JSON.parse(result); if (typeof answer.executable === 'string' && typeof answer.version === 'string') {
+      const answer = pythonOutput(await probe(candidate, ['-c', pythonCode], /^\{/));
+      if (answer) {
         view.python = answer.executable; view.versions!.python = answer.version; break;
-      } } catch { /* not a Python response */ }
+      }
     }
     if (!view.python) missing('python');
     else {
       probeEnv.SVAIB_PYTHON = view.python;
-      // Pi uses spawn(SVAIB_PYTHON || python3); CC/Codex first invoke python3.
-      if (context?.provider !== 'pi') {
-        const launcher = hasShim ? shim : resolve('python3');
-        if (!await probe(launcher, ['-c', pythonCode], /^\{/)) missing('python');
+      // Common preparation publishes both names for the same native Python.
+      if (platform === 'win32' && context?.provider !== 'pi') {
+        const launcher = hasShim ? shim : context ? resolve('python3') : null;
+        if (!usesSelectedPython(await probe(launcher, ['-c', pythonCode], /^\{/))
+          || (!context && !await isFile(join(bin, 'python3')))) missing('python');
       }
     }
   }
   if (requirements.includes('bash')) {
     // An explicitly selected CC Bash is usable without making git.exe a dispatch dependency.
-    for (const bash of [variable(env, 'CLAUDE_CODE_GIT_BASH_PATH'), previous?.bash]) {
+    for (const bash of [variable(env, 'CLAUDE_CODE_GIT_BASH_PATH')]) {
       if (bash && await probe(bash, ['-c', 'printf svaib-bash-ok'], /^svaib-bash-ok$/)) { view.bash = bash; break; }
     }
     const bases = ['ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'].map(name => variable(env, name)).filter((value): value is string => !!value);
-    const gits = [previous?.git, resolve('git.exe'), ...bases.map(base => win32.join(base, 'Git', 'cmd', 'git.exe'))];
+    const gits = [resolve('git.exe'), ...bases.map(base => win32.join(base, 'Git', 'cmd', 'git.exe'))];
     for (const git of view.bash ? [] : [...new Set(gits)]) {
       const version = await probe(git, ['--version'], /^git version /); if (!git || !version) continue;
       const base = win32.dirname(win32.dirname(git));
-      for (const bash of [variable(env, 'CLAUDE_CODE_GIT_BASH_PATH'), previous?.bash, win32.join(base, 'bin', 'bash.exe'), win32.join(base, 'usr', 'bin', 'bash.exe')]) {
+      for (const bash of [variable(env, 'CLAUDE_CODE_GIT_BASH_PATH'), win32.join(base, 'bin', 'bash.exe'), win32.join(base, 'usr', 'bin', 'bash.exe')]) {
         if (bash && await probe(bash, ['-c', 'printf svaib-bash-ok'], /^svaib-bash-ok$/)) { view.git = git; view.bash = bash; view.versions!.git = version; break; }
       }
       if (view.bash) break;
@@ -111,17 +110,21 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
     if (!view.bash) missing('bash');
     else if (view.python) {
       // Exercise the actual shell lookup used by CC's python3 hook command.
-      if (!await probe(view.bash, ['-c', `python3 -c '${pythonCode.replaceAll("'", "'\\''")}'`], /^\{/)) missing('python');
+      if (!usesSelectedPython(await probe(view.bash, ['-c', `python3 -c '${pythonCode.replaceAll("'", "'\\''")}'`], /^\{/))) missing('python');
     }
   }
-  if (requirements.includes('node') || requirements.includes('npm') || requirements.includes('bb')) {
-    let node: WindowsNode | null = null;
-    if (previous?.node && previous.npmCli) {
-      const value = await probe(previous.node, ['-p', 'JSON.stringify({version:process.versions.node,electron:!!process.versions.electron})'], /^\{/);
-      try { const parsed = JSON.parse(value ?? '{}'); if (!parsed.electron && Number(parsed.version?.split('.')[0]) >= 22)
-        node = { executable: previous.node, npmCli: previous.npmCli, version: parsed.version }; } catch { /* rediscover */ }
+  if (requirements.includes('git') && !view.git) {
+    const gitPaths = platform === 'win32'
+      ? ['ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'].map(name => variable(env, name)).filter((value): value is string => !!value)
+        .map(base => win32.join(base, 'Git', 'cmd', 'git.exe')) : [];
+    for (const git of [resolve(platform === 'win32' ? 'git.exe' : 'git'), ...gitPaths]) {
+      const version = await probe(git, ['--version'], /^git version /);
+      if (git && version) { view.git = git; view.versions!.git = version; break; }
     }
-    node ??= await (options.discoverNode ?? (async () => platform === 'win32'
+    if (!view.git) missing('git');
+  }
+  if (requirements.includes('node') || requirements.includes('npm') || requirements.includes('bb')) {
+    const node = await (options.discoverNode ?? (async () => platform === 'win32'
       ? (await discoverWindowsNode(signal, probeEnv, run)).runtime : null))(signal);
     if (node) {
       view.node = node.executable; view.npmCli = node.npmCli; view.versions!.node = node.version;
@@ -141,21 +144,8 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
     if (!version) missing('bb'); else view.versions!.bb = version;
   }
   if (requirements.includes('launcher') && context) {
-    const name = context.provider === 'codex' ? 'codex' : context.provider === 'pi' ? 'pi' : 'claude';
-    let executable = context.executable ?? resolve(name), args = context.args ?? [];
-    let invalidLaunch = false;
-    // BB's Pi bridge resolves these on the execution host. Backend discovery
-    // supplies only a native fallback; ownership is irrelevant to a safe probe.
-    if (context.provider === 'pi' && env.BB_PI_BRIDGE_COMMAND) {
-      executable = env.BB_PI_BRIDGE_COMMAND;
-      try {
-        const prefix: unknown = env.BB_PI_BRIDGE_ARGS ? JSON.parse(env.BB_PI_BRIDGE_ARGS) : [];
-        if (!Array.isArray(prefix) || !prefix.every(arg => typeof arg === 'string')) throw new Error('Invalid Pi arguments');
-        args = prefix;
-      } catch { invalidLaunch = true; }
-    }
-    // Keep host override values local: argv may contain user credentials.
-    const version = invalidLaunch ? null : await probe(executable, [...args, '--version'], /\d+\.\d+/);
+    const executable = context.executable ?? resolve(context.provider === 'codex' ? 'codex' : 'claude');
+    const version = await probe(executable, [...(context.args ?? []), '--version'], /\d+\.\d+/);
     if (!version) missing('launcher');
     else {
       view.versions!.launcher = version;
@@ -176,165 +166,88 @@ export async function inspectRuntime(root: string, context: RuntimeContext | nul
   }
   view.status = view.missing!.length ? 'failed' : 'ready'; view.step = view.missing![0] ?? 'ready';
   view.message = view.status === 'ready' ? 'Необходимые компоненты работают.'
+    : !context && platform === 'win32' ? 'Нужно подготовить компоненты, отмеченные ниже.'
+    : !context ? (view.python ? 'Python найден, но общий запуск для хуков ещё не настроен.' : 'Не найден Python 3.10 или новее.')
     : `Не работают необходимые компоненты: ${view.missing!.join(', ')}. Открой настройки svaib → Подготовка компьютера.`;
   return view;
 }
 
-/** Explicit repair: the only runtime entry which can install or write launchers. */
-export async function prepareRuntime(root: string, signal: AbortSignal, options: RuntimePreparationOptions = {}): Promise<RuntimeView> {
-  const scope = JSON.stringify(options.context ?? null);
-  const pending = jobs.get(root); if (pending) { if (scopes.get(root) === scope) return pending; await pending; return fenceRepair(await inspectRuntime(root, options.context ?? null, signal, options), options.context); }
-  const cancel = new AbortController(); cancellations.set(root, cancel); scopes.set(root, scope);
-  const job = prepare(root, AbortSignal.any([signal, cancel.signal]), options).finally(() => { jobs.delete(root); cancellations.delete(root); scopes.delete(root); }); jobs.set(root, job); return job;
+/** Install only missing components. A retry always starts with a fresh probe. */
+export function prepareRuntime(root: string, signal: AbortSignal, options: RuntimePreparationOptions = {}): Promise<RuntimeView> {
+  const scope = JSON.stringify([options.context ?? null, !!options.portableNode]);
+  const running = jobs.get(root);
+  if (running) return running.scope === scope ? running.result : Promise.resolve({
+    platform: options.platform ?? process.platform, status: 'failed', step: 'busy',
+    message: 'На компьютере уже идёт другая подготовка. Дождись её завершения и повтори.',
+  });
+  const cancel = new AbortController();
+  const result = prepare(root, AbortSignal.any([signal, cancel.signal]), options).finally(() => jobs.delete(root));
+  jobs.set(root, { scope, result, cancel });
+  return result;
 }
+
 export async function cancelRuntime(root: string) {
-  cancellations.get(root)?.abort();
-  const pending = jobs.get(root); if (pending) return pending;
-  const previous = await readStatus(root);
-  return inspectRuntime(root, previous?.context ?? null);
+  const job = jobs.get(root);
+  job?.cancel.abort();
+  return job?.result ?? inspectRuntime(root);
 }
+
 async function prepare(root: string, signal: AbortSignal, options: RuntimePreparationOptions): Promise<RuntimeView> {
   const platform = options.platform ?? process.platform, env = options.env ?? toolchain.environment();
   const resolve = options.resolve ?? safeResolve, run = options.run ?? runWindowsNodeCommand;
-  let view = await inspectRuntime(root, options.context ?? null, signal, options);
-  // A possibly-running installer fences conflicting mutation, never factual probes.
-  if (view.installerUncertain) return fenceRepair(view, options.context);
-  if (!isAbsolute(root)) throw new Error('Нужна абсолютная папка подготовки рабочего места.');
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  if ((await lstat(root)).isSymbolicLink()) throw new Error('Папка подготовки стала ссылкой. Существующие файлы сохранены.');
-  const lock = join(root, 'prepare.lock');
-  // Serialize every main-lock acquisition, stale takeover and release. This
-  // empty sibling survives rm(lock); rmdir(claim) is the atomic handoff. A crash
-  // while holding it fails closed rather than guessing that mutation stopped.
-  const claim = join(root, 'prepare.lock.claim');
-  async function claimLock(wait = false) {
-    for (let attempt = 0; attempt < (wait ? 100 : 3); attempt++) {
-      try { await mkdir(claim); return true; }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const entry = await lstat(claim).catch(error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; });
-        if (!entry) continue; // A normal neighbour release raced our EEXIST.
-        if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error('Блокировка подготовки стала ссылкой или файлом. Подготовка остановлена.');
-        if (!wait) return false;
-      }
-      if (wait) await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    return false;
-  }
-  const busy = (): RuntimeView => ({ platform, status: 'preparing', step: 'lock', message: 'Подготовка уже выполняется на этом компьютере. Дождись её завершения.' });
-  if (!await claimLock()) return busy();
-  try {
-    try { await mkdir(lock); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if ((await lstat(lock)).isSymbolicLink()) throw new Error('Блокировка подготовки стала ссылкой. Подготовка остановлена.');
-      let alive = true;
-      try { const pid = Number(await readFile(join(lock, 'pid'), 'utf8')); if (Number.isInteger(pid) && pid > 0) process.kill(pid, 0);
-        else alive = Date.now() - (await stat(lock)).mtimeMs < 30_000; }
-      catch (probe) {
-        if ((probe as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
-        else if ((probe as NodeJS.ErrnoException).code === 'ENOENT') { try { alive = Date.now() - (await stat(lock)).mtimeMs < 30_000; } catch { alive = false; } }
-      }
-      if (alive) return busy();
-      await options.beforeStaleLockTakeover?.();
-      // No other worker can replace this directory between PID read and rm.
-      await rm(lock, { recursive: true }); await mkdir(lock);
-    }
-    if ((await lstat(lock)).isSymbolicLink()) throw new Error('Блокировка подготовки стала ссылкой. Подготовка остановлена.');
-    await writeFile(join(lock, 'pid'), String(process.pid), { flag: 'wx' });
-  } finally { await rmdir(claim); }
-  async function releaseOwnedLock() {
-    // Cancellation does not cancel cleanup; a busy/crashed claim fails closed.
-    if (!await claimLock(true)) return;
-    try {
-      if ((await lstat(lock)).isSymbolicLink()) throw new Error('Блокировка подготовки стала ссылкой. Подготовка остановлена.');
-      if (await readFile(join(lock, 'pid'), 'utf8') === String(process.pid)) await rm(lock, { recursive: true });
-    } finally { await rmdir(claim); }
-  }
-  let retainLock = false;
-  async function save() { const temp = join(root, 'status-' + process.pid + '.tmp'); await writeFile(temp, JSON.stringify(view)); await rename(temp, join(root, 'status.json')); options.progress?.(view); }
-  async function step(name: string, message: string) { view = { ...view, status: 'preparing', step: name, message }; await save(); signal.throwIfAborted(); }
-  async function refresh() { await (options.refresh ?? (() => toolchain.refresh()))().catch(() => { signal.throwIfAborted(); }); }
-  async function externalInstaller<T>(work: () => Promise<T>): Promise<T> {
-    // Existing status is the crash fence. A dead orchestration worker does not
-    // prove an external installer stopped; persist this BEFORE invoking it.
-    view = { ...view, installerUncertain: true }; retainLock = true; await save();
-    try {
-      const result = await work();
-      view = { ...view, installerUncertain: false }; await save(); retainLock = false;
-      return result;
-    } catch (error) {
-      if (!(error as { cleanupPending?: boolean }).cleanupPending) {
-        // The runner confirmed exit (including a confirmed cancellation).
-        view = { ...view, installerUncertain: false }; await save(); retainLock = false;
-      }
-      throw error;
-    }
-  }
-  async function install(id: string, name: string) {
-    await step(name, `Устанавливаю ${name}. Если Windows покажет системный запрос, подтверди его.`);
-    const winget = resolve('winget.exe'); if (!winget) throw new Error(`WinGet недоступен. Установи ${name} вручную и повтори подготовку.`);
-    await externalInstaller(() => run(winget, ['install', '--id', id, '--exact', '--source', 'winget', '--no-upgrade', '--silent',
-      '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'], signal, { timeoutMs: 10 * 60_000, env }));
-    signal.throwIfAborted(); await refresh();
+  const inspect = (extra: RuntimePreparationOptions = {}) => inspectRuntime(root, options.context ?? null, signal, { ...options, ...extra });
+  let view: RuntimeView = { platform, status: 'idle', step: 'probe', message: '' };
+  const progress = (step: string, message: string) => options.progress?.({ ...view, status: 'preparing', step, message });
+  async function install(step: string, id: string, name: string) {
+    const winget = resolve('winget.exe');
+    if (!winget) throw new Error(`WinGet недоступен. Установи ${name} вручную и проверь компоненты снова.`);
+    progress(step, `Устанавливаю ${name}. Если Windows покажет системный запрос, подтверди его.`);
+    await run(winget, ['install', '--id', id, '--exact', '--source', 'winget', '--no-upgrade', '--silent',
+      '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'], signal, { timeoutMs: 10 * 60_000, env });
+    signal.throwIfAborted();
+    view = await inspect();
   }
   try {
-    // The initial inspect can predate another worker's installer. This read is
-    // authoritative under our exclusive main lock and precedes EVERY status
-    // write. Preserve the persisted bytes and the lock if work is unfinished.
-    const currentStatus = await readStatus(root);
-    if (unfinishedInstaller(currentStatus)) {
-      retainLock = true;
-      return fenceRepair({ ...view, installerUncertain: true }, options.context);
+    view = await inspect();
+    if (platform !== 'win32') return view; // Standard python3 from PATH; no private launcher on POSIX.
+    if (view.requirements!.includes('python') && !view.python) await install('python', 'Python.Python.3.13', 'Python');
+    if (view.python && (options.context || view.missing!.includes('python'))) {
+      progress('python', 'Настраиваю общий запуск Python для хуков…');
+      await writeWindowsPythonLaunchers(root, view.python);
+      view = await inspect();
     }
-    await step('probe', 'Проверяю необходимые компоненты компьютера.'); await refresh();
-    if (view.requirements!.includes('python') && !view.python && platform === 'win32') {
-      await install('Python.Python.3.13', 'Python'); view = await inspectRuntime(root, options.context ?? null, signal, options);
-    }
-    if (view.requirements!.includes('python') && !view.python) throw new Error('Python 3.10+ не запускается. Установи Python и повтори подготовку.');
-    if (platform === 'win32' && view.requirements!.includes('bash') && !view.bash) {
-      await install('Git.Git', 'Git for Windows с Git Bash'); view = await inspectRuntime(root, options.context ?? null, signal, options);
-      if (!view.bash) throw new Error('Git Bash не запускается. Проверь Git for Windows и повтори подготовку.');
-    }
-    if (platform === 'win32' && view.requirements!.includes('node') && (!view.node || !view.versions?.npm)) {
-      await step('node', 'Проверяю Node.js и npm для установщика.');
-      const node = await externalInstaller(async () => options.portableNode
+    if (view.missing!.includes('bash') || view.missing!.includes('git')) await install('git', 'Git.Git', 'Git for Windows с Git Bash');
+    let node: WindowsNode | null = null;
+    if (view.missing!.includes('node') || view.missing!.includes('npm')) {
+      progress('node', 'Устанавливаю Node.js и npm. Если Windows покажет системный запрос, подтверди его.');
+      node = options.portableNode
         ? await (options.portable ?? (signal => ensureKimiRuntime(join(root, 'portable', 'runtime'), signal, { forceManaged: true })))(signal)
-        : await (options.node ?? (signal => ensureWindowsNode(signal)))(signal));
-      if (!node) throw new Error('Нужен рабочий Node.js 22+ с npm. Установи его или выбери переносимый резерв: bb svaib-workplace runtime prepare --portable-node.');
-      view.node = node.executable; view.npmCli = node.npmCli; view.versions = { ...view.versions, node: node.version }; await save();
+        : await (options.node ?? (signal => ensureWindowsNode(signal)))(signal);
+      if (!node) throw new Error('Нужен Node.js 22+ с npm. Установи его и проверь компоненты снова.');
     }
-    if (view.python && view.requirements!.includes('python')) {
-      const bin = join(root, 'bin'); await mkdir(bin, { recursive: true });
-      if ((await lstat(bin)).isSymbolicLink()) throw new Error('Папка launcher стала ссылкой. Существующие файлы сохранены.');
-      for (const name of platform === 'win32' ? ['python3', 'python3.cmd'] : ['python3']) {
-        try { if ((await lstat(join(bin, name))).isSymbolicLink()) throw new Error('Launcher стал ссылкой. Существующие файлы сохранены.'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      }
-      const quoted = (platform === 'win32' ? view.python.replaceAll('\\', '/') : view.python).replaceAll("'", "'\\''");
-      await writeFile(join(bin, 'python3'), `#!/bin/sh\nexec '${quoted}' "$@"\n`, { mode: 0o700 });
-      await chmod(join(bin, 'python3'), 0o700);
-      // Windowless native hooks do not inherit the interactive console's UTF-8 code page.
-      if (platform === 'win32') await writeFile(join(bin, 'python3.cmd'), '@chcp 65001 >nul\r\n@setlocal DisableDelayedExpansion\r\n@"' + view.python.replaceAll('%', '%%') + '" %*\r\n');
-      // Include known installation directories even before the parent BB gets a new PATH.
-      view.path = platform === 'win32' ? [bin, win32.dirname(view.python), ...(view.git ? [win32.dirname(view.git)] : []), ...(view.bash ? [win32.dirname(view.bash)] : []),
-        ...(view.node ? [win32.dirname(view.node)] : []), variable(env, 'PATH') ?? ''].join(';')
-        : [...new Set([bin, dirname(view.python), ...(variable(env, 'PATH') ?? '').split(delimiter)])].join(delimiter); await save();
-    }
-    view = await inspectRuntime(root, options.context ?? null, signal, { ...options, env: { ...env, ...(view.python ? { SVAIB_PYTHON: view.python } : {}), ...(view.path ? { PATH: view.path } : {}) } });
-    // A successful operation replaces only its history; no failure is a lasting gate.
-    delete view.operationError; await save();
-    if (view.status === 'ready') {
-      const temporary = join(root, 'environment-' + process.pid + '.tmp');
-      await writeFile(temporary, JSON.stringify(runtimeEnvironment(view)), { mode: 0o600 });
-      await rename(temporary, join(root, 'environment.json'));
-    }
-    return view;
+    signal.throwIfAborted();
+    progress('verify', 'Повторно проверяю компоненты…');
+    return await inspect(node ? { discoverNode: async () => node } : {});
   } catch (error) {
-    retainLock ||= (error as { cleanupPending?: boolean }).cleanupPending === true;
-    view = { ...view, platform, status: 'failed', message: signal.aborted ? 'Подготовка отменена. Повтор запускается кнопкой «Подготовить» или CLI prepare --retry.'
-      : `${error instanceof Error ? error.message : 'Подготовка не завершена.'} Для повтора: bb svaib-workplace runtime prepare --retry.` };
-    if (retainLock) view = { ...view, step: 'cleanup', installerUncertain: true, message: 'Завершение установщика не подтверждено. Второй установщик не запущен. Проверь завершение процесса в Windows; подготовка требует технического восстановления.' };
-    await save(); return view;
-  } finally { if (!retainLock) await releaseOwnedLock(); }
+    return { ...view, status: 'failed', ...(signal.aborted ? { step: 'cancelled' } : {}), message: signal.aborted ? 'Подготовка остановлена. Можно проверить компоненты снова.'
+      : error instanceof Error ? error.message : 'Не удалось подготовить компьютер. Проверь компоненты и повтори.' };
+  }
+}
+
+async function writeWindowsPythonLaunchers(root: string, python: string) {
+  if (!isAbsolute(root)) throw new Error('Нужна абсолютная папка подготовки компьютера.');
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const bin = join(root, 'bin');
+  for (const path of [root, bin, join(bin, 'python3'), join(bin, 'python3.cmd')]) {
+    const info = await lstat(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    });
+    if (info?.isSymbolicLink()) throw new Error('Путь запуска Python стал ссылкой. Файлы не изменены.');
+  }
+  await mkdir(bin, { recursive: true, mode: 0o700 });
+  const quoted = python.replaceAll('\\', '/').replaceAll("'", "'\\''");
+  await writeFile(join(bin, 'python3'), `#!/bin/sh\nexec '${quoted}' "$@"\n`, { mode: 0o700 });
+  // With CREATE_NO_WINDOW, set UTF-8 before cmd reads a Unicode executable path.
+  await writeFile(join(bin, 'python3.cmd'),
+    '@chcp 65001 >nul\r\n@setlocal DisableDelayedExpansion\r\n@"' + python.replaceAll('%', '%%') + '" %*\r\n');
 }

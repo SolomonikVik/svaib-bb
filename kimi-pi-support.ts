@@ -1,82 +1,58 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { isPiModelCredentialName, kimiPiRegistrationSchema, type KimiPiRegistration } from './kimi-pi-contract';
+import { z } from 'zod';
+import { piAutoOverrideNames as names } from './pi-openrouter-contract';
 
-/** Only paths and launch arguments are persisted or registered. Never credentials. */
-export type PiLaunch = KimiPiRegistration;
-const names = ['PI_CODING_AGENT_DIR', 'BB_PI_BRIDGE_ARGS', 'BB_PI_BRIDGE_COMMAND'] as const;
+const legacyLaunch = z.object({ command: z.string(), args: z.tuple([z.string(), z.uuid()]), agentDir: z.string() });
+export type KimiPiSupport = Awaited<ReturnType<typeof createKimiPiSupport>>;
 
 export async function createKimiPiSupport(bb: BbPluginApi, hostId: string | null) {
-  const key = 'kimi-pi-launch:v1:' + (hostId ?? 'unavailable');
-  const saved = kimiPiRegistrationSchema.safeParse(await bb.storage.kv.get(key));
-  let launch: PiLaunch | null = saved.success ? saved.data : null;
-  const supported = typeof bb.sdk.system.machineEnvironment === 'function'
-    && typeof bb.sdk.system.setMachineEnvironmentVariable === 'function';
-  const note = (registration: PiLaunch) => `svaib Kimi/Pi ${registration.args[1]}`;
-  async function preflight() {
-    if (!hostId || !supported) throw new Error('PI_UNSUPPORTED');
-    // The public environment API addresses the server machine, not an arbitrary host.
-    if ((await bb.sdk.system.config()).primaryHostId !== hostId) throw new Error('PI_WRONG_HOST');
-    const environment = await bb.sdk.system.machineEnvironment();
-    for (const variable of environment.variables) {
-      if (!(names as readonly string[]).includes(variable.name)) continue;
-      if (!launch || variable.note !== note(launch)) throw new Error('PI_FOREIGN_ENV');
-    }
-    return environment;
+  const saved = legacyLaunch.safeParse(await bb.storage.kv.get('kimi-pi-launch:v1:' + (hostId ?? 'unavailable')));
+  const owned = saved.success ? {
+    note: 'svaib Kimi/Pi ' + saved.data.args[1],
+    values: { PI_CODING_AGENT_DIR: saved.data.agentDir, BB_PI_BRIDGE_ARGS: JSON.stringify(saved.data.args), BB_PI_BRIDGE_COMMAND: saved.data.command },
+  } : null;
+  let restartRequired = false;
+  let migrating: Promise<boolean> | undefined;
+
+  async function environment() {
+    if (!hostId || (await bb.sdk.system.config()).primaryHostId !== hostId) throw new Error('PI_WRONG_HOST');
+    if (typeof bb.sdk.system.machineEnvironment !== 'function') throw new Error('PI_UNSUPPORTED');
+    return (await bb.sdk.system.machineEnvironment()).variables;
   }
-  return {
-    supported,
-    owned: () => launch !== null,
-    async managedActive() {
-      const registration = launch;
-      if (!registration) return false;
-      const environment = await bb.sdk.system.machineEnvironment();
-      return names.every(name => environment.variables.some(variable => variable.name === name && variable.note === note(registration)));
-    },
-    async nativePreflight() {
-      if (!hostId || (await bb.sdk.system.config()).primaryHostId !== hostId) throw new Error('PI_WRONG_HOST');
-      const environment = await bb.sdk.system.machineEnvironment();
-      // Public reads hide values. Never guess the profile behind an operator override.
-      if (environment.variables.some(variable => (names as readonly string[]).includes(variable.name))) throw new Error('PI_FOREIGN_ENV');
-    },
-    async nativeEnvironmentCredential() {
-      return (await bb.sdk.system.machineEnvironment()).variables.some(variable => variable.name === 'KIMI_API_KEY');
-    },
-    async installNative() {
-      await this.nativePreflight();
-      if (!hostId || typeof bb.sdk.hosts.installProviderCli !== 'function') throw new Error('PI_NATIVE_INSTALL_UNAVAILABLE');
-      // The official installer serializes its jobs. The caller verifies the
-      // actual executable after this request, including an ambiguous Failed result.
-      try { await bb.sdk.hosts.installProviderCli({ hostId, provider: 'pi', actionKind: 'install' }); }
-      catch { /* A transport/installer error alone does not prove the CLI is absent. */ }
-    },
-    async hasExternalCredentials() {
-      return (await bb.sdk.system.machineEnvironment()).variables.some(variable => isPiModelCredentialName(variable.name));
-    },
-    preflight,
-    async activate(registration: PiLaunch) {
-      const parsed = kimiPiRegistrationSchema.parse(registration);
-      if (launch && launch.args[1] !== parsed.args[1]) throw new Error('PI_LAUNCH_CHANGED');
-      const repairing = launch !== null && JSON.stringify(launch) !== JSON.stringify(parsed);
-      await preflight();
-      // Save ownership before the first setter. A restart between setters can
-      // safely fill missing names without replacing any existing value.
-      await bb.storage.kv.set(key, parsed); launch = parsed;
-      const values = { PI_CODING_AGENT_DIR: parsed.agentDir,
-        BB_PI_BRIDGE_ARGS: JSON.stringify(parsed.args), BB_PI_BRIDGE_COMMAND: parsed.command };
-      let changed = false;
-      // Commit the command last. Persisted launch plus matching ownership notes
-      // permits explicit repair; operator variables still fail preflight.
-      for (const name of names) {
-        const current = await preflight();
-        const missing = !current.variables.some(variable => variable.name === name);
-        await bb.sdk.system.setMachineEnvironmentVariable({ name, value: values[name], note: note(parsed) });
-        changed ||= repairing || missing;
-      }
-      const confirmed = await preflight();
-      if (names.some(name => !confirmed.variables.some(variable => variable.name === name && variable.note === note(parsed)))) {
-        throw new Error('PI_REGISTRATION_INCOMPLETE');
-      }
-      return { changed };
-    },
-  };
+  function overrides(variables: Awaited<ReturnType<typeof environment>>) {
+    return variables.flatMap(variable => {
+      const name = names.find(key => key === variable.name);
+      if (!name) return [];
+      const ours = !!owned && variable.note === owned.note && (variable.value == null || variable.value === owned.values[name]);
+      return [{ name, ours }];
+    });
+  }
+  async function detachLegacy() {
+    let current = overrides(await environment());
+    if (!current.length || current.some(variable => !variable.ours)) return false;
+    if (typeof bb.sdk.system.deleteMachineEnvironmentVariable !== 'function') throw new Error('PI_UNSUPPORTED');
+    // Detach only the old BB registration. The old profile and its files are never opened.
+    for (const name of [...names].reverse()) {
+      if (!current.some(variable => variable.name === name)) continue;
+      try { await bb.sdk.system.deleteMachineEnvironmentVariable({ name }); }
+      catch { throw new Error('PI_RESTORE_FAILED'); }
+      current = overrides(await environment());
+      if (current.some(variable => !variable.ours)) throw new Error('PI_FOREIGN_ENV');
+    }
+    if (current.length) throw new Error('PI_RESTORE_FAILED');
+    restartRequired = true;
+    return true;
+  }
+
+  function migrateLegacy() {
+    if (!owned || restartRequired) return Promise.resolve(restartRequired);
+    return migrating ??= detachLegacy().finally(() => { migrating = undefined; });
+  }
+
+  return { migrateLegacy, async nativePreflight() {
+    if (await migrateLegacy()) throw new Error('PI_RESTART_REQUIRED');
+    const variables = await environment();
+    if (overrides(variables).length) throw new Error('PI_FOREIGN_ENV');
+    return variables;
+  } };
 }

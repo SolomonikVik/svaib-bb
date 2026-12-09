@@ -8,11 +8,12 @@ import type { CatalogWorkspace, WorkplaceConfig } from './config';
 import type { AccountView } from './account/contracts';
 import { validatePersistentFolder } from './account/folder-selection';
 import { readViewCompanyBinding, type PersistentRootValidator, type VerifiedViewCompany } from './view-native-context';
+import { piTrustNotice, piTrustStateSchema, type PiTrustState } from './pi-workspace-trust-contract';
 
 export const companySelector = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 export const companyRowSchema = z.object({ companyId: companySelector, name: z.string(), role: z.enum(['owner', 'member']),
   visible: z.boolean(), ready: z.boolean(), workspaceId: z.string().nullable(), projectName: z.string().nullable(), issue: z.string().nullable(),
-  localPath: z.string().nullable(),
+  localPath: z.string().nullable(), piTrustIssue: z.string().optional(),
 }).strict();
 export const companyDirectorySchema = z.object({ accountId: z.string().nullable(), companies: z.array(companyRowSchema) }).strict();
 export type CompanyDirectory = z.infer<typeof companyDirectorySchema>;
@@ -26,6 +27,11 @@ export const companyWorkspaceRpc = {
 };
 const bindingSchema = z.object({ environmentId: z.string(), projectId: z.string(), hostId: z.string(), visible: z.boolean(), root: z.string() }).strict();
 type Binding = z.infer<typeof bindingSchema>;
+const stopAutoGrant = (status: PiTrustState) => status === 'ready' || status === 'denied' || status === 'untrusted';
+const piTrustReceipt = z.union([
+  z.object({ status: piTrustStateSchema, stopAutoGrant: z.boolean() }).strict(),
+  piTrustStateSchema.transform(status => ({ status, stopAutoGrant: stopAutoGrant(status) })),
+]);
 const preferencesSchema = z.record(companySelector, bindingSchema);
 type AccountPort = { account: { view(): Promise<AccountView> }; epoch(): number;
   verifiedCompany(companyId: string, signal?: AbortSignal): Promise<VerifiedViewCompany> };
@@ -46,12 +52,23 @@ export function matchesCompanyProfileScope(workspace: CatalogWorkspace, scopes: 
 /** Personal BB preferences; membership and folder bindings are checked independently on every read. */
 export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginKvStorage; account: AccountPort;
   legacy(): Promise<WorkplaceConfig>; validateRoot?: PersistentRootValidator; onClaimed?(ids: string[]): void;
-  onScopesChanged?(scopes: CompanyProfileScope[]): void }) {
+  onScopesChanged?(scopes: CompanyProfileScope[]): void;
+  isPiTrustEnabled?(): Promise<boolean>;
+  preparePiTrust?(binding: Pick<Binding, 'root' | 'hostId' | 'projectId'>, allowGrant: boolean): Promise<PiTrustState | undefined> }) {
   const { sdk, kv, account } = options;
   const key = (id: string) => 'workplace:companies:' + id;
   const queues = new Map<string, Promise<unknown>>();
+  const pendingPiBindings = new Set<string>();
   const claimsKey = 'workplace:company-profile-claims';
   const scopesKey = 'workplace:company-profile-scopes';
+  // Keep temporary receipts outside the stable binding format. Older plugin
+  // builds can still read every company binding after a rollback.
+  const piTrustKey = (accountId: string, companyId: string, binding: Binding) => 'workplace:pi-trust:' + createHash('sha256')
+    .update(JSON.stringify([accountId, companyId, binding.hostId, binding.projectId, binding.environmentId, binding.root])).digest('hex');
+  async function piTrustStatus(accountId: string, companyId: string, binding: Binding) {
+    const result = piTrustReceipt.safeParse(await kv.get(piTrustKey(accountId, companyId, binding)));
+    return result.success ? result.data : undefined;
+  }
   async function claimedScopes(): Promise<CompanyProfileScope[]> {
     const value = await kv.get(scopesKey);
     return value === undefined ? [] : z.array(scopeSchema).parse(value);
@@ -136,21 +153,25 @@ export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginK
     const p = await principal();
     const [claimedIds, scopes, legacy] = await Promise.all([claimedLegacyIds(), claimedScopes(), options.legacy()]);
     const claimed = [...new Set([...claimedIds, ...legacy.workspaces.filter(w => matchesCompanyProfileScope(w, scopes)).map(w => w.id)])];
-    if (!p.id) return { accountId: null, companies: [], workspaces: [], replaced: claimed };
-    const prefs = await preferences(p.id);
+    const accountId = p.id;
+    if (!accountId) return { accountId: null, companies: [], workspaces: [], replaced: claimed };
+    const [prefs, piTrustEnabled] = await Promise.all([preferences(accountId), options.isPiTrustEnabled?.() ?? !!options.preparePiTrust]);
     const workspaces: { workspace: CatalogWorkspace; visible: boolean; member: VerifiedViewCompany }[] = [];
     const replaced: string[] = [...claimed];
     const companies = await Promise.all(p.companies.map(async c => {
       const binding = prefs[c.company_id];
       const base = { companyId: c.company_id, name: c.company_name || c.tenant_name || c.company_id, role: c.role ?? 'member' as const,
         visible: false, ready: false, workspaceId: null, projectName: null, localPath: null, issue: null };
-      if (!binding) return base;
+      if (!binding || pendingPiBindings.has(piTrustKey(accountId, c.company_id, binding))) return base;
       try {
-        const built = await materialize(c.company_id, base.name, binding);
-        if (built.member.account_id !== p.id) throw new Error('account_changed');
+        const [built, receipt] = await Promise.all([materialize(c.company_id, base.name, binding),
+          piTrustEnabled ? piTrustStatus(accountId, c.company_id, binding) : undefined]);
+        const piTrust = receipt?.status;
+        if (built.member.account_id !== accountId) throw new Error('account_changed');
         workspaces.push({ workspace: built.workspace, visible: binding.visible, member: built.member });
         if (built.legacyId && !replaced.includes(built.legacyId)) replaced.push(built.legacyId);
-        return { ...base, visible: binding.visible, ready: true, workspaceId: built.workspace.id, projectName: built.projectName, localPath: built.workspace.root };
+        return { ...base, visible: binding.visible, ready: true, workspaceId: built.workspace.id, projectName: built.projectName, localPath: built.workspace.root,
+          ...(piTrust && piTrust !== 'ready' ? { piTrustIssue: piTrustNotice[piTrust] } : {}) };
       } catch {
         return { ...base, issue: 'Подключение пространства нужно проверить.' };
       }
@@ -177,45 +198,102 @@ export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginK
     unchanged(p.epoch);
     return result;
   }
-  async function update(companyId: string, edit: (previous: Binding | undefined) => Promise<Binding>) {
+  async function update(companyId: string, edit: (previous: Binding | undefined, accountId: string) => Promise<Binding | undefined>,
+    afterBind?: (binding: Binding, accountId: string, epoch: number) => Promise<void>) {
     const p = await principal();
     if (!p.id || !p.companies.some(c => c.company_id === companyId)) throw new Error('Компания недоступна этому аккаунту.');
     const id = p.id;
     const job = (queues.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
       unchanged(p.epoch);
       const prefs = await preferences(id);
-      const value = await edit(prefs[companyId]);
+      const value = await edit(prefs[companyId], id);
       unchanged(p.epoch);
-      const scopes = await claimedScopes();
-      if (!scopes.some(s => s.root === value.root && s.hostId === value.hostId)) {
-        const next = [...scopes, { root: value.root, hostId: value.hostId }];
-        await kv.set(scopesKey, next);
-        options.onScopesChanged?.(next);
-      }
-      // Once a local profile is adopted by a company it must never reappear as
-      // an unscoped legacy tab after logout, revoked membership, or a broken folder.
-      const legacy = await options.legacy();
-      const adopted = legacy.workspaces.filter(w => !w.personal && !w.clientHub && !w.linkHub &&
-        w.root === value.root && w.projectId === value.projectId && w.environmentId === value.environmentId && w.hostId === value.hostId);
-      if (adopted.length) {
-        const claimed = await claimedLegacyIds();
-        const next = [...new Set([...claimed, ...adopted.map(w => w.id)])];
-        await kv.set(claimsKey, next);
-        options.onClaimed?.(next);
-      }
-      unchanged(p.epoch);
-      await kv.set(key(id), { ...prefs, [companyId]: value });
-      unchanged(p.epoch);
+      if (!value) return;
+      const pendingKey = afterBind && piTrustKey(id, companyId, value);
+      if (pendingKey) pendingPiBindings.add(pendingKey);
+      try {
+        const scopes = await claimedScopes();
+        if (!scopes.some(s => s.root === value.root && s.hostId === value.hostId)) {
+          const next = [...scopes, { root: value.root, hostId: value.hostId }];
+          await kv.set(scopesKey, next);
+          options.onScopesChanged?.(next);
+        }
+        // Once a local profile is adopted by a company it must never reappear as
+        // an unscoped legacy tab after logout, revoked membership, or a broken folder.
+        const legacy = await options.legacy();
+        const adopted = legacy.workspaces.filter(w => !w.personal && !w.clientHub && !w.linkHub &&
+          w.root === value.root && w.projectId === value.projectId && w.environmentId === value.environmentId && w.hostId === value.hostId);
+        if (adopted.length) {
+          const claimed = await claimedLegacyIds();
+          const next = [...new Set([...claimed, ...adopted.map(w => w.id)])];
+          await kv.set(claimsKey, next);
+          options.onClaimed?.(next);
+        }
+        unchanged(p.epoch);
+        await kv.set(key(id), { ...prefs, [companyId]: value });
+        unchanged(p.epoch);
+        // Never write native trust for a binding which failed to persist.
+        await afterBind?.(value, id, p.epoch);
+      } finally { if (pendingKey) pendingPiBindings.delete(pendingKey); }
     });
     queues.set(id, job);
     try { await job; } finally { if (queues.get(id) === job) queues.delete(id); }
     return directory();
   }
   async function directory(): Promise<CompanyDirectory> { const { accountId, companies } = await catalog(); return { accountId, companies }; }
-  return { catalog, directory, targets, claimedLegacyIds, claimedScopes,
+
+  async function preparePiTrust(accountId: string, companyId: string, binding: Binding, epoch: number, recheck = false) {
+    if (!options.preparePiTrust || options.isPiTrustEnabled && !(await options.isPiTrustEnabled())) return;
+    const previous = await piTrustStatus(accountId, companyId, binding);
+    unchanged(epoch);
+    if (previous?.stopAutoGrant && !recheck) return;
+    // Folder verification and saving the binding may have taken time. Check
+    // membership again before making a lasting change to the native profile.
+    const member = await account.verifiedCompany(companyId);
+    unchanged(epoch);
+    if (member.account_id !== accountId || member.epoch !== epoch) throw new Error('Подключение изменилось.');
+    const status = await options.preparePiTrust(binding, !previous?.stopAutoGrant).catch(() => 'failed' as const);
+    unchanged(epoch);
+    if (status && status !== previous?.status) await kv.set(piTrustKey(accountId, companyId, binding), {
+      status, stopAutoGrant: !!previous?.stopAutoGrant || stopAutoGrant(status),
+    });
+  }
+
+  // Upgrade only saved bindings of the live account. Coalesce the startup and
+  // first Cabinet read. Terminal receipts prevent auto-granting after revocation.
+  let piReconciliation: { accountId: string; epoch: number; job: Promise<void> } | undefined;
+  async function reconcilePiTrust() {
+    const p = await principal();
+    const accountId = p.id;
+    if (!accountId || !options.preparePiTrust) return;
+    if (piReconciliation?.accountId === accountId && piReconciliation.epoch === p.epoch) return piReconciliation.job;
+    const job = (async () => {
+      const previous = await preferences(accountId);
+      for (const company of p.companies) {
+        const binding = previous[company.company_id];
+        if (!binding || (await piTrustStatus(accountId, company.company_id, binding))?.stopAutoGrant) continue;
+        await update(company.company_id, async (current, activeAccountId) => {
+          unchanged(p.epoch);
+          if (!current || activeAccountId !== accountId) return;
+          let verified: Awaited<ReturnType<typeof checked>>;
+          try { verified = await checked(company.company_id, current.environmentId, current); }
+          catch { return; }
+          if (verified.member.account_id !== accountId) return;
+          await preparePiTrust(accountId, company.company_id, current, p.epoch);
+          return undefined;
+        }).catch(() => { /* A stale binding remains unchanged. */ });
+      }
+    })();
+    piReconciliation = { accountId, epoch: p.epoch, job };
+    return job;
+  }
+
+  return { catalog, directory, targets, claimedLegacyIds, claimedScopes, reconcilePiTrust,
+    resetPiTrustReconciliation: () => { piReconciliation = undefined; },
     journeyFolder: async (accountId: string, companyId: string, currentEnvironmentId?: string) => {
       try {
         const saved = (await preferences(accountId))[companyId];
+        if (saved && pendingPiBindings.has(piTrustKey(accountId, companyId, saved))) return;
         const environmentId = saved?.environmentId ?? currentEnvironmentId;
         if (!environmentId) return;
         const { environment, member } = await checked(companyId, environmentId, saved);
@@ -234,10 +312,11 @@ export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginK
       if (built.member.account_id !== p.id) throw new Error('Подключение изменилось.');
       return built.workspace;
     },
-    bind: (companyId: string, environmentId: string) => update(companyId, async () => {
+    bind: (companyId: string, environmentId: string) => update(companyId, async (_, accountId) => {
       const verified = await checked(companyId, environmentId);
+      if (verified.member.account_id !== accountId) throw new Error('Подключение изменилось.');
       return { environmentId, projectId: verified.project.id, hostId: verified.environment.hostId, root: verified.root, visible: true };
-    }),
+    }, (binding, accountId, epoch) => preparePiTrust(accountId, companyId, binding, epoch, true)),
     show: (companyId: string, visible: boolean) => update(companyId, async previous => {
       if (!previous) throw new Error('Сначала подключи пространство компании.');
       await checked(companyId, previous.environmentId, previous);

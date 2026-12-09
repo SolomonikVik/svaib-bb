@@ -1,80 +1,70 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useBbContext, useRealtime, useRpc } from '@get-bb/plugin-sdk/app';
+import { useCallback, useEffect, useState } from 'react';
+import { useRealtime, useRpc } from '@get-bb/plugin-sdk/app';
 import type { runtimeSettingsContract } from './runtime-settings-contract';
-import { runtimeProgressSchema, type RuntimeView } from './runtime-contract';
-import './kimi-setup.css';
+import { runtimeProgressSchema, type RuntimeRequirement, type RuntimeView } from './runtime-contract';
 
-const visibilityKey = 'svaib.runtime-preparation.hidden';
-/** This surface needs neither a model nor a svaib login. Opening only probes. */
-export function RuntimePreparation({ settings = true, cabinetVisible, onVisibilityChange }: { settings?: boolean; cabinetVisible?: boolean; onVisibilityChange?(visible: boolean): Promise<void> }) {
+const windowsComponents: { name: string; requires: RuntimeRequirement[] }[] = [
+  { name: 'Python для хуков', requires: ['python'] },
+  { name: 'Git for Windows и Git Bash', requires: ['git', 'bash'] },
+  { name: 'Node.js 22+ и npm', requires: ['node', 'npm'] },
+];
+
+export function RuntimePreparation() {
   const rpc = useRpc<typeof runtimeSettingsContract>();
-  const { threadId } = useBbContext();
-  const [dismissed, setDismissed] = useState(() => { try { return window.localStorage.getItem(visibilityKey) === 'true'; } catch { return false; } });
-  const [visibilityBusy, setVisibilityBusy] = useState(false);
-  const [view, setView] = useState<RuntimeView | null>(null);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState('');
-  const epoch = useRef(0), running = useRef(false);
-  const refresh = useCallback(async () => {
-    const current = epoch.current;
-    try {
-      const next = await rpc.call('computerStatus', { threadId });
-      if (current === epoch.current) { setView(next); setError(''); }
-    } catch { if (current === epoch.current) setError('Безопасная проверка недоступна. Подключи компьютер и повтори.'); }
-  }, [rpc, threadId]);
-  useEffect(() => { epoch.current++; setView(null); setError(''); void refresh(); }, [refresh]);
-  useRealtime('runtime-preparation-changed', (event: unknown) => {
-    if (!event || typeof event !== 'object' || !('hostId' in event)) return;
-    const result = runtimeProgressSchema.safeParse('progress' in event ? event.progress : null);
-    if (running.current && result.success) setProgress(result.data.message);
-    if (!running.current) void refresh();
+  const [view, setView] = useState<RuntimeView>();
+  const [work, setWork] = useState<'check' | 'prepare' | 'stop' | null>('check');
+  const [message, setMessage] = useState('Проверяю компоненты компьютера…');
+  const [showRestart, setShowRestart] = useState(false);
+  const inspect = useCallback(async () => {
+    setWork('check'); setShowRestart(false); setMessage('Проверяю компоненты компьютера…');
+    try { setView(await rpc.call('computerStatus', null)); setMessage(''); }
+    catch { setView(undefined); setMessage('Не удалось проверить компьютер BB.'); }
+    finally { setWork(null); }
+  }, [rpc]);
+  useEffect(() => { void inspect(); }, [inspect]);
+  useRealtime('runtime-preparation-changed', (data: unknown) => {
+    if (work !== 'prepare' || !data || typeof data !== 'object' || !('progress' in data)) return;
+    const progress = runtimeProgressSchema.safeParse(data.progress);
+    if (progress.success && !progress.data.context && progress.data.status === 'preparing') setMessage(progress.data.message);
   });
-  useEffect(() => {
-    const focus = () => { if (!running.current) void refresh(); };
-    window.addEventListener('focus', focus); return () => window.removeEventListener('focus', focus);
-  }, [refresh]);
-  async function repair() {
-    if (running.current) return;
-    running.current = true; setBusy(true); setError(''); setProgress('Проверяю компоненты перед подготовкой…');
-    const current = ++epoch.current;
+
+  async function prepare() {
+    setWork('prepare'); setMessage('Проверяю, какие компоненты нужно подготовить…');
     try {
-      const next = await rpc.call('computerPrepare', { threadId });
-      if (current === epoch.current) setView(next);
-    } catch { if (current === epoch.current) setError('Подготовка прервана. Проверь компьютер и нажми «Проверить»; повтор установки запускается явно.'); }
-    finally { running.current = false; setBusy(false); }
+      const result = await rpc.call('computerPrepare', null);
+      setView(result); setShowRestart(result.platform === 'win32' && result.status === 'ready'); setMessage('');
+    }
+    catch { setMessage('Подготовка не завершилась. Проверь компоненты и повтори.'); }
+    finally { setWork(null); }
   }
+
   async function cancel() {
-    const current = epoch.current;
-    try { const next = await rpc.call('computerCancel', null); if (current === epoch.current) setView(next); }
-    catch { if (current === epoch.current) setError('Не удалось подтвердить отмену. Проверь подключение компьютера.'); }
+    setWork('stop'); setMessage('Останавливаю подготовку…');
+    try { await rpc.call('computerCancel', null); }
+    catch {
+      setWork(current => current === 'stop' ? 'prepare' : current);
+      setMessage('Не удалось остановить подготовку. Ожидаю её результат.');
+    }
   }
-  const hidden = cabinetVisible === undefined ? dismissed : !cabinetVisible;
-  async function setHidden(nextHidden: boolean) {
-    setVisibilityBusy(true);
-    try {
-      if (onVisibilityChange) await onVisibilityChange(!nextHidden);
-      setDismissed(nextHidden);
-      try { if (nextHidden && !onVisibilityChange) window.localStorage.setItem(visibilityKey, 'true'); else window.localStorage.removeItem(visibilityKey); } catch { /* Browser-only fallback is optional. */ }
-    } catch { setError('Не удалось сохранить видимость панели. Повтори действие.'); }
-    finally { setVisibilityBusy(false); }
-  }
-  // Settings always expose the controls. The cabinet stays quiet while a safe
-  // probe is pending or the selected launch is ready; dismissal only affects UI.
-  if (!settings && (hidden || (!view && !error) || ((view?.status === 'ready' || view?.previouslyPrepared) && !view.installerUncertain && !busy && !error))) return null;
-  return <section className="svb svaib-setup-panel svb-runtime" aria-label="Подготовка компьютера" aria-busy={busy}>
-    <div className="svaib-setup-panel-heading"><div><span className="svb-kicker">Рабочее место</span><h2>Подготовка компьютера</h2></div>
-      {!settings && <button className="svb-text-button" disabled={busy || visibilityBusy} onClick={() => { void setHidden(true); }}>Скрыть</button>}
-    </div>
-    <p>Проверим компоненты текущего компьютера и исправим недостающее. Windows может запросить разрешение.</p>
-    <p role="status" className="svaib-setup-panel-note">{busy ? progress : view?.message || 'Проверяю компоненты…'}</p>
-    {view?.missing?.length ? <p>Не выполнено: {view.missing.map(key => ({ python: 'Python для хуков', bash: 'Git Bash', node: 'Node.js', npm: 'npm', bb: 'BB CLI', launcher: 'запуск выбранного агента' })[key]).join(', ')}.</p> : null}
-    {view?.operationError && <p>Последняя подготовка: {view.operationError}</p>}
-    {error && <p role="alert" className="svaib-setup-panel-error">{error}</p>}
+
+  const windows = view?.platform === 'win32';
+  const ready = view?.status === 'ready';
+  return <section aria-label="Подготовка компьютера">
+    {windows ? <p>На Windows проверяем Python для хуков, Git for Windows с Git Bash и Node.js с npm.</p>
+      : <p>Общий компонент для хуков — Python 3.10 или новее.</p>}
+    <p role="status">{message || (ready ? (windows ? 'Компоненты компьютера проверены.' : 'Python для хуков найден.') : view?.message)}</p>
+    {work && <progress aria-label={work === 'check' ? 'Проверка компонентов' : 'Подготовка компонентов'} />}
+    {windows && !work && view.missing && <ul aria-label="Компоненты компьютера">
+      {windowsComponents.map(component => <li key={component.name}>
+        {component.name} — {component.requires.some(name => view.missing?.includes(name)) ? 'нужно подготовить' : 'проверено'}
+      </li>)}
+    </ul>}
+    {view && !windows && !ready && !work && <p>Установи Python 3.10 или новее и проверь, что команда python3 доступна из PATH.</p>}
+    {showRestart && <p>Перезапусти BB и открытые харнессы, чтобы они получили новый PATH.</p>}
     <div className="svb-kimi-actions">
-      <button className="svb-primary-button" disabled={busy} onClick={() => void repair()}>Проверить и подготовить</button>
-      {busy && <button className="svb-text-button" onClick={() => void cancel()}>Отменить подготовку</button>}
-      {settings && hidden && <button className="svb-text-button" disabled={visibilityBusy} onClick={() => { void setHidden(false); }}>Показывать в кабинете</button>}
+      <button className="svb-secondary-button" type="button" disabled={!!work} onClick={() => { void inspect(); }}>Проверить компоненты</button>
+      {windows && !ready && <button className="svb-secondary-button" type="button" disabled={!!work} onClick={() => { void prepare(); }}>Подготовить компьютер</button>}
+      {(work === 'prepare' || work === 'stop') && <button className="svb-secondary-button" type="button" disabled={work === 'stop'} onClick={() => { void cancel(); }}>Остановить</button>}
     </div>
   </section>;
 }

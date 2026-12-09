@@ -5,13 +5,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { browserContract } from './account/browser-contract';
 import { supportsConnection, type ConnectionProvider } from './account/connection-providers';
 import { runtimeSignals, type RuntimeContext, type RuntimeView } from './runtime-contract';
-import { runtimeSettingsContract } from './runtime-settings-contract';
+import { runtimeSettingsContract, type SetupPackageResult, type SetupResetResult } from './runtime-settings-contract';
+import type { KimiPiSupport } from './kimi-pi-support';
 
 /** Safe probes and explicit repair only; ordinary requests are never gated (simplification plan, stage 5). */
-export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => ({ update: true, trust: true }), prepareProvider = async (_provider: string) => {}) {
+export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => ({ update: true, trust: true }),
+  models?: { stockPi: KimiPiSupport['nativePreflight']; resetClaude: () => Promise<SetupResetResult[]> }) {
   const client = bb.hosts.experimental_client({ contract: browserContract, experimental_signals: runtimeSignals });
   const probes = new Map<string, Promise<RuntimeView>>(), jobs = new Map<string, Promise<RuntimeView>>();
-  const computerJobs = new Map<string, { scope: string; abort: AbortController; result: Promise<RuntimeView> }>();
   const abort = new AbortController(); bb.onDispose(() => abort.abort());
   bb.background.service('codex-hook-check', {
     async start(signal) {
@@ -87,7 +88,7 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
     const key = JSON.stringify([hostId, context, portableNode]), pending = jobs.get(key); if (pending) return pending;
     const job = (async (): Promise<RuntimeView> => {
       const resolved = await resolveContext(hostId, context);
-      return client.call('runtimePrepare', { context: resolved, retry: true, portableNode },
+      return client.call('runtimePrepare', { context: resolved, portableNode },
         { hostId, signal: abort.signal, timeoutMs: 35 * 60_000 });
     })().finally(() => { jobs.delete(key); bb.realtime.publish('runtime-preparation-changed', { hostId }); });
     jobs.set(key, job); return job;
@@ -105,49 +106,68 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
     return { hostId: environment.hostId, context: await resolveContext(environment.hostId,
       { provider: thread.providerId, action: 'setup' as const, hooks: true }), cwd: environment.path };
   }
-  const preparationKey = (scope: Awaited<ReturnType<typeof computer>>) =>
-    'computer-prepared:v1:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex');
-  async function computerRun(threadId: string | null, repair: boolean): Promise<RuntimeView> {
-    let initial = await computer(threadId);
-    if (repair && initial.context) {
-      if (threadId && (await bb.sdk.threads.get({ threadId })).status === 'active') throw new Error('Дождись завершения ответа агента и повтори подготовку.');
-      await prepareProvider(initial.context.provider);
-      initial = await computer(threadId);
+  async function primaryHost() {
+    const { primaryHostId } = await bb.sdk.system.config();
+    if (!primaryHostId) throw new Error('Компьютер исполнения BB недоступен.');
+    return primaryHostId;
+  }
+  async function installCli(hostId: string, provider: Exclude<RuntimeContext['provider'], 'acp-claude-kimi'>) {
+    if (process.platform === 'win32' && provider === 'pi') {
+      const runtime = await prepare(hostId, { provider, action: 'install', hooks: false });
+      if (runtime.status !== 'ready') return runtime.message;
     }
-    // The receipt is a display preference for a previously verified launch. It never authorizes a launch or supplies a fresh hook verdict.
-    const receiptKey = preparationKey(initial);
-    const signature = (view: RuntimeView) => createHash('sha256').update(JSON.stringify(
-      [view.platform, view.python, view.bash, view.node, view.npmCli, view.versions, view.requirements])).digest('hex');
-    let result: RuntimeView;
-    if (repair) {
-      const scope = JSON.stringify(initial), pending = computerJobs.get(initial.hostId);
-      if (pending) {
-        if (pending.scope !== scope) throw new Error('На этом компьютере уже идёт подготовка другого профиля.');
-        return pending.result;
+    try { await bb.sdk.hosts.installProviderCli({ hostId, provider: provider === 'claude-code' ? 'claude' : provider, actionKind: 'install' }); }
+    catch { /* Recheck the executable even if the native installer returned an error. */ }
+  }
+  async function setupLauncher(hostId: string, provider: RuntimeContext['provider'], install: boolean) {
+    const request = { provider, action: 'setup' as const };
+    const detect = () => resolveContext(hostId, request);
+    const harness = await detect();
+    if (harness.executable || !install || provider === 'acp-claude-kimi') return { harness };
+    const error = await installCli(hostId, provider);
+    if (error) return { harness, error };
+    if (provider !== 'pi') return { harness: await detect() };
+
+    // BB may finish installing before the executable is visible in its inventory.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([abort.signal, stop.signal]);
+    async function poll() {
+      while (!signal.aborted) {
+        const ready = await detect();
+        if (ready.executable) return ready;
+        await delay(1_000, undefined, { signal });
       }
-      const cancel = new AbortController();
-      const operation = (async () => {
-        await bb.storage.kv.delete(receiptKey).catch(() => {});
-        const result = await client.call('computerPrepare', { context: initial.context, cwd: initial.cwd, ...await maintenance() },
-          { hostId: initial.hostId, signal: AbortSignal.any([abort.signal, cancel.signal]), timeoutMs: 35 * 60_000 });
-        if (JSON.stringify(await computer(threadId)) !== JSON.stringify(initial)) throw new Error('Рабочее место изменилось. Повтори подготовку.');
-        if (initial.context?.executable && initial.cwd && result.status === 'ready' && !result.installerUncertain && !result.operationError)
-          await bb.storage.kv.set(receiptKey, signature(result)).catch(() => {});
-        return result;
-      })();
-      computerJobs.set(initial.hostId, { scope, abort: cancel, result: operation });
-      try { result = await operation; } finally { computerJobs.delete(initial.hostId); }
-    } else result = await client.call('runtimeInspect', initial.context, { hostId: initial.hostId, signal: abort.signal, timeoutMs: 45_000 });
-    if (JSON.stringify(await computer(threadId)) !== JSON.stringify(initial)) throw new Error('Рабочее место изменилось. Повтори подготовку.');
-    if (repair) return result;
-    // The mark outlives a skip: its reason reaches the view as operationError and must not erase the receipt.
-    const saved = await bb.storage.kv.get<string>(receiptKey).catch(() => undefined);
-    const marked = Boolean(saved && result.status === 'ready' && !result.installerUncertain && signature(result) === saved);
-    if (saved && !marked) await bb.storage.kv.delete(receiptKey).catch(() => {});
-    if (result.status !== 'ready') return result;
-    return { ...result, status: 'idle', previouslyPrepared: marked && !result.operationError, message: marked
-      ? 'Подготовка пройдена ранее. Компоненты компьютера доступны.'
-      : 'Компоненты доступны. Кнопка подготовки проверит исполнение хуков установленного Harness.' };
+      return harness;
+    }
+    try { return { harness: await Promise.race([poll(), delay(10_000, harness, { signal })]) }; }
+    finally { stop.abort(); }
+  }
+  const piNotDetected = 'BB пока не обнаружил Pi. Подожди немного и проверь статус, не запуская установку снова.';
+  async function resetAgentSetup(): Promise<SetupResetResult[]> {
+    if (!models) throw new Error('Сброс настройки недоступен.');
+    const hostId = await primaryHost();
+    const target = { hostId, signal: abort.signal, timeoutMs: 180_000 };
+    const resetPi = async (): Promise<SetupResetResult[]> => {
+      try {
+        const environment = await models.stockPi();
+        const externalKimi = environment.some(variable => variable.name === 'KIMI_API_KEY' && variable.value !== '');
+        const pi = await resolveContext(hostId, { provider: 'pi', action: 'setup' });
+        return await client.call('resetPiSetup', { executable: pi.executable ?? null, externalKimi }, target);
+      } catch (error) {
+        return [{ state: 'skipped', message: error instanceof Error && error.message === 'PI_RESTART_REQUIRED'
+          ? 'Перезапусти BB после перехода на штатный Pi, затем повтори сброс.'
+          : 'Сброс Pi не подтверждён. Нужен штатный запуск Pi без переопределений.' }];
+      }
+    };
+    const resetPackage = async (provider: 'codex' | 'claude-code'): Promise<SetupResetResult> => {
+      const label = provider === 'codex' ? 'Codex' : 'Claude Code';
+      const { executable } = await resolveContext(hostId, { provider, action: 'setup' });
+      if (!executable) return { state: 'skipped', message: label + ' не найден. Сброс его пакета не подтверждён.' };
+      const result = await client.call('resetHarnessPackage', { provider, executable }, target)
+        .catch(() => ({ state: 'skipped' as const, message: 'Сброс пакета не подтверждён.' }));
+      return { ...result, message: label + ' — ' + result.message };
+    };
+    return (await Promise.all([resetPi(), models.resetClaude(), resetPackage('codex'), resetPackage('claude-code')])).flat();
   }
   const maintaining = new Set<string>();
   bb.events.on('thread.idle', async ({ thread }) => {
@@ -165,20 +185,31 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
         if (Number(await bb.storage.kv.get(key) ?? 0) > Date.now()) return;
         // Throttle failures too. A package check never generates a chat message.
         await bb.storage.kv.set(key, Date.now() + 24 * 60 * 60_000);
-        const result = await client.call('harnessMaintain', { target: { provider: initial.context.provider, executable: initial.context.executable, ...(initial.context.args ? { args: initial.context.args } : {}), cwd: initial.cwd },
+        await client.call('harnessMaintain', { target: { provider: initial.context.provider, executable: initial.context.executable, ...(initial.context.args ? { args: initial.context.args } : {}), cwd: initial.cwd },
           options: { update: preferences.update, trust: false, install: false } }, { hostId: initial.hostId, signal: abort.signal, timeoutMs: 5 * 60_000 });
-        // A skip changed nothing; only a real update asks for the hooks to be re-verified.
-        if (result.state === 'updated') await bb.storage.kv.delete(preparationKey(initial));
       } finally { maintaining.delete(key); }
     } catch { if (!abort.signal.aborted) bb.log.warn('Автообновление Harness не подтверждено. Действующая установка и источник сохранены.'); }
   });
   bb.rpc.register(runtimeSettingsContract, {
-    computerStatus: ({ threadId }) => computerRun(threadId, false),
-    computerPrepare: ({ threadId }) => computerRun(threadId, true),
-    computerCancel: async () => {
-      const { hostId } = await computer(null); computerJobs.get(hostId)?.abort.abort();
-      const result = await client.call('runtimeCancel', null, { hostId, timeoutMs: 15_000 });
-      return { ...result, status: 'failed' as const, message: 'Подготовка отменена. Сохранённый вход не сброшен; перед повтором проверим фактическое состояние.' };
+    computerStatus: async () => client.call('runtimeInspect', null, { hostId: await primaryHost(), timeoutMs: 45_000 }),
+    computerPrepare: async () => client.call('runtimePrepare', {}, { hostId: await primaryHost(), signal: abort.signal, timeoutMs: 35 * 60_000 }),
+    computerCancel: async () => client.call('runtimeCancel', null, { hostId: await primaryHost(), timeoutMs: 15_000 }),
+    resetAgentSetup,
+    async installSetupPi(): Promise<SetupPackageResult> {
+      const { harness, error } = await setupLauncher(await primaryHost(), 'pi', true);
+      if (error) return { state: 'blocked', message: error };
+      return harness.executable ? { state: 'installed', message: 'Pi установлен.' }
+        : { state: 'missing', message: piNotDetected };
+    },
+    async setupHarness({ provider, install }): Promise<SetupPackageResult> {
+      const hostId = await primaryHost();
+      const { harness, error } = await setupLauncher(hostId, provider, install);
+      if (error) return { state: 'blocked', message: error };
+      if (!harness.executable) return provider === 'acp-claude-kimi'
+        ? { state: 'blocked', message: 'Сначала добавь Claude Code + Kimi в разделе доступа к модели.' }
+        : { state: 'missing', message: provider === 'pi' && install ? piNotDetected : 'Харнесс не найден. Установи его через BB и проверь снова.' };
+      return client.call('setupHarness', { provider, executable: harness.executable, ...(harness.args ? { args: harness.args } : {}), install },
+        { hostId, signal: abort.signal, timeoutMs: install ? 35 * 60_000 : 150_000 });
     },
     runtimeHosts: async () => {
       const [config, hosts] = await Promise.all([bb.sdk.system.config(), bb.sdk.hosts.list()]);
@@ -190,7 +221,7 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
   });
   return {
     commands: [{ name: 'runtime', summary: 'Проверить или явно подготовить компьютер для выбранного провайдера',
-      usage: 'bb svaib-workplace runtime status|prepare|cancel [--provider codex|claude-code|acp-claude-kimi|pi] [--action dispatch|setup|install|cli] [--portable-node] [--host <id>]' }],
+      usage: 'bb svaib-workplace runtime status|prepare|cancel [--provider codex|claude-code|acp-claude-kimi] [--action dispatch|setup|install|cli] [--portable-node] [--host <id>]' }],
     async run(argv: string[], signal?: AbortSignal) {
       try {
         const args = [...argv], action = args.shift(); let hostId: string | null = null, portableNode = false;
@@ -198,9 +229,13 @@ export function registerRuntimeGate(bb: BbPluginApi, maintenance = async () => (
         while (args.length) {
           const flag = args.shift();
           if (flag === '--host') { hostId = args.shift() ?? null; if (!hostId) throw new Error('Укажи компьютер после --host.'); }
-          else if (flag === '--retry') { /* Legacy flag: prepare is always an explicit fresh repair. */ }
           else if (flag === '--portable-node') portableNode = true;
-          else if (flag === '--provider') { const next = args.shift(); if (!next || !supportsConnection(next)) throw new Error('Неизвестный провайдер.'); provider = next; }
+          else if (flag === '--provider') {
+            const next = args.shift();
+            if (next === 'pi') throw new Error('Настрой Pi через svaib → «Настроить агента».');
+            if (!next || !supportsConnection(next)) throw new Error('Неизвестный провайдер.');
+            provider = next;
+          }
           else if (flag === '--action') { const next = args.shift(); if (!['dispatch', 'setup', 'install', 'cli'].includes(next ?? '')) throw new Error('Неизвестный сценарий.'); runtimeAction = next as RuntimeContext['action']; }
           else throw new Error('Неизвестный параметр подготовки.');
         }

@@ -9,7 +9,7 @@ import type { KimiDiagnosticLog } from './kimi-diagnostics';
 import type { NativePiRegistration, NativePiStatus } from './kimi-pi-contract';
 
 const PROVIDER = 'kimi-coding';
-const BASE_URL = 'https://api.kimi.ai/coding/v1';
+export const KIMI_PI_BASE_URL = 'https://api.kimi.ai/coding/v1';
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const noLog: KimiDiagnosticLog = () => {};
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -60,10 +60,10 @@ function kimiCredential(auth: Record<string, any>) {
   if (credential?.type === 'api_key' && (typeof credential.key !== 'string' || !credential.key)) throw problem('PI_NATIVE_PROFILE_BLOCKED');
   return credential as Record<string, any> | undefined;
 }
-const ownerPath = (root: string, directory: string) => join(root, 'native-' + hash(directory) + '.json');
+const nativePiOwnerPath = (root: string, directory: string) => join(root, 'native-' + hash(directory) + '.json');
 async function ownerFile(root: string, directory: string): Promise<Owner | null> {
   if (!await regular(root, true)) return null;
-  const path = ownerPath(root, directory);
+  const path = nativePiOwnerPath(root, directory);
   if (!await regular(path)) return null;
   const owner = await jsonFile(path);
   if (owner.schema !== 1 || owner.agentDir !== directory
@@ -132,37 +132,28 @@ async function state(ownerRoot: string, directory: string, env: NodeJS.ProcessEn
   const owned = fingerprint !== null && !!owner && (owner.credentialHash === fingerprint || owner.pendingHash === fingerprint);
   const modelsPath = join(directory, 'models.json');
   const modelsRaw = await regular(modelsPath) ? await readFile(modelsPath) : null;
-  let models: Record<string, any> = {}, provider: Record<string, any> | undefined, modelsDamaged = false;
-  try {
-    const parsed: unknown = modelsRaw === null ? {} : JSON.parse(modelsRaw.toString('utf8').replace(/^\uFEFF/, ''));
-    if (!record(parsed)) throw problem('PI_NATIVE_PROFILE_BLOCKED');
-    models = parsed;
-    provider = kimiModels(models);
-  } catch {
-    if (!owned) throw problem('PI_NATIVE_PROFILE_BLOCKED');
-    modelsDamaged = true;
-    // Keep every parseable unrelated field/provider. Raw bytes are retained
-    // before explicit repair when the generated transport cannot be parsed.
-    if (!record(models.providers)) models = { ...models, providers: {} };
-    else models = { ...models, providers: { ...models.providers } };
-    delete models.providers[PROVIDER];
-  }
-  const needsRepair = owned && (modelsRaw === null || modelsDamaged || provider?.baseUrl !== BASE_URL)
-    || provider?.baseUrl !== undefined && provider.baseUrl !== BASE_URL;
-  if (needsRepair && !owned) throw problem('PI_NATIVE_PROFILE_BLOCKED');
-  const externalKey = Object.keys(env).includes('KIMI_API_KEY') || provider?.apiKey !== undefined;
-  return { auth, models, modelsRaw, modelsDamaged, credential, provider, owner, fingerprint, owned, hasCredential: credential !== undefined || externalKey, externalKey, needsRepair };
+  const models: unknown = modelsRaw === null ? {} : JSON.parse(modelsRaw.toString('utf8').replace(/^\uFEFF/, ''));
+  if (!record(models)) throw problem('PI_NATIVE_PROFILE_BLOCKED');
+  const provider = kimiModels(models);
+  if ((owned || provider?.baseUrl !== undefined) && provider?.baseUrl !== KIMI_PI_BASE_URL) throw problem('PI_NATIVE_PROFILE_BLOCKED');
+  const externalKey = !!env.KIMI_API_KEY || provider?.apiKey !== undefined;
+  const settingsPath = join(directory, 'settings.json');
+  const settingsRaw = await regular(settingsPath) ? await readFile(settingsPath) : null;
+  const settings = await jsonFile(settingsPath);
+  const selectors = settings.enabledModels;
+  // Add Kimi to a restricted list without changing any existing selector.
+  const nextSelectors = Array.isArray(selectors) && selectors.every(x => typeof x === 'string')
+    && selectors.length > 0
+    && !selectors.some(x => /^kimi-coding\s*\/\s*/i.test(x)) ? [...selectors, PROVIDER + '/*'] : null;
+  const hasCredential = credential !== undefined || externalKey;
+  // A literal Kimi Code key in native auth.json can also predate the wizard.
+  const canReplaceKey = !externalKey && credential?.type === 'api_key' && /^sk-kimi-[A-Za-z0-9_-]+$/.test(credential.key);
+  return { models, modelsRaw, credential, provider, fingerprint, owned, hasCredential, canReplaceKey, settingsPath, settingsRaw, settings, nextSelectors };
 }
 
 async function checkModelsSnapshot(path: string, before: Buffer | null) {
   const current = await regular(path) ? await readFile(path) : null;
   if (before === null ? current !== null : current === null || !current.equals(before)) throw problem('PI_NATIVE_PROFILE_CHANGED');
-}
-
-async function backupDamagedModels(path: string, current: { modelsRaw: Buffer | null; modelsDamaged: boolean }) {
-  if (current.modelsDamaged && current.modelsRaw !== null) {
-    await writeFile(path + '.before-repair-' + randomUUID(), current.modelsRaw, { mode: 0o600, flag: 'wx' });
-  }
 }
 
 /** Inspect native CLI/profile without creating files or resolving credential values. */
@@ -177,8 +168,8 @@ export async function inspectNativeKimiPi(ownerRoot: string, signal: AbortSignal
     if (!isAbsolute(registration.command) || registration.agentDir !== directory || !registration.args.every(arg => typeof arg === 'string')) throw problem('PI_NATIVE_PROFILE_BLOCKED');
     const cliVersion = await (options.probeVersion ?? probeNativePiVersion)(registration, signal);
     if (!supportedVersion(cliVersion)) throw problem('PI_NATIVE_VERSION_UNSUPPORTED');
-    return { installed: true, registration, profile: current.hasCredential ? 'ready' : 'absent',
-      hasCredential: current.hasCredential, canReplaceKey: current.owned && !current.externalKey, ...(current.needsRepair ? { needsRepair: true } : {}) };
+    return { installed: true, registration, profile: current.hasCredential && current.nextSelectors ? 'restricted' : current.hasCredential ? 'ready' : 'absent',
+      hasCredential: current.hasCredential, canReplaceKey: current.canReplaceKey };
   } catch {
     signal.throwIfAborted();
     return { installed: registration !== null, registration: null, profile: 'blocked', hasCredential: false, canReplaceKey: false };
@@ -186,68 +177,73 @@ export async function inspectNativeKimiPi(ownerRoot: string, signal: AbortSignal
 }
 
 /** Add only Kimi fields in the actual native profile; native auth lock protects other providers. */
-export async function prepareNativeKimiPi(ownerRoot: string, apiKey: string | undefined, signal: AbortSignal,
+export async function prepareNativeKimiPi(ownerRoot: string, apiKey: string, signal: AbortSignal,
   log: KimiDiagnosticLog = noLog, options: NativePiOptions & { replaceKey?: boolean } = {}): Promise<NativePiRegistration> {
   signal.throwIfAborted();
   if (!isAbsolute(ownerRoot)) throw problem('PI_NATIVE_PROFILE_BLOCKED');
-  if (apiKey !== undefined && (!/^sk-kimi-[A-Za-z0-9_-]+$/.test(apiKey) || apiKey.length > 512)) throw problem('PI_NATIVE_KEY_REQUIRED');
+  if (!/^sk-kimi-[A-Za-z0-9_-]+$/.test(apiKey) || apiKey.length > 512) throw problem('PI_NATIVE_KEY_REQUIRED');
   const inspected = await inspectNativeKimiPi(ownerRoot, signal, options);
   if (!inspected.installed) throw problem('PI_NATIVE_NOT_INSTALLED');
-  if (inspected.profile === 'blocked' || !inspected.registration) throw problem('PI_NATIVE_PROFILE_BLOCKED');
+  if (inspected.profile === 'blocked' || (inspected.profile === 'restricted' && !options.replaceKey) || !inspected.registration) throw problem('PI_NATIVE_PROFILE_BLOCKED');
   const registration = inspected.registration; const directory = registration.agentDir;
   // An existing login or environment credential needs no writes, even a supplied key
   // must not silently replace it. Recheck under lock below before every mutation.
-  if (inspected.hasCredential && !options.replaceKey && !inspected.needsRepair) return registration;
-  if (!apiKey && !inspected.hasCredential) throw problem('PI_NATIVE_KEY_REQUIRED');
-  if (!await regular(directory, true)) await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (inspected.hasCredential && !options.replaceKey) return registration;
   const authPath = join(directory, 'auth.json'); const modelsPath = join(directory, 'models.json');
   // Match Pi's proper-lockfile(authPath) protocol. Exclusive creation never replaces a file.
-  try { await writeFile(authPath, '{}\n', { mode: 0o600, flag: 'wx' }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw problem('PI_NATIVE_PROFILE_BLOCKED'); }
+  if (!options.replaceKey) {
+    if (!await regular(directory, true)) await mkdir(directory, { recursive: true, mode: 0o700 });
+    try { await writeFile(authPath, '{}\n', { mode: 0o600, flag: 'wx' }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw problem('PI_NATIVE_PROFILE_BLOCKED'); }
+  } else if (!inspected.canReplaceKey) throw problem('PI_NATIVE_PROFILE_CHANGED');
   await regular(authPath);
   let compromised = false;
-  let releaseAuth: (() => Promise<void>) | undefined; let releaseModels: (() => Promise<void>) | undefined;
+  const releases: Array<() => Promise<void>> = [];
   try {
     // Pi has synchronous readers using proper-lockfile's default 10s stale
     // threshold as well as its 30s async path; refresh inside both windows.
-    releaseAuth = await lockfile.lock(authPath, { retries: 0, stale: 30_000, update: 5_000, onCompromised: () => { compromised = true; } });
-    releaseModels = await lockfile.lock(modelsPath, { realpath: false, retries: 0, stale: 30_000, update: 5_000, onCompromised: () => { compromised = true; } });
+    for (const path of [authPath, modelsPath, join(directory, 'settings.json')])
+      releases.push(await lockfile.lock(path, { realpath: false, retries: 0, stale: 30_000, update: 5_000, onCompromised: () => { compromised = true; } }));
     const check = () => { signal.throwIfAborted(); if (compromised) throw problem('PI_NATIVE_PROFILE_CHANGED'); };
     check();
     const current = await state(ownerRoot, directory, options.env ?? process.env);
-    if (current.hasCredential && !options.replaceKey && !current.needsRepair) return registration;
-    if (options.replaceKey && (!current.owned || current.externalKey)) throw problem('PI_NATIVE_PROFILE_CHANGED');
-    if (current.needsRepair && !options.replaceKey) {
-      if (!current.owned) throw problem('PI_NATIVE_PROFILE_CHANGED');
-      await options.beforeWrite?.('models'); check();
-      await checkModelsSnapshot(modelsPath, current.modelsRaw);
-      await backupDamagedModels(modelsPath, current);
-      await atomicJson(modelsPath, { ...current.models, providers: { ...current.models.providers,
-        [PROVIDER]: { ...current.provider, baseUrl: BASE_URL } } });
+    async function updateScope() {
+      if (!current.nextSelectors) return;
+      check();
+      await checkModelsSnapshot(current.settingsPath, current.settingsRaw);
+      await atomicJson(current.settingsPath, { ...current.settings, enabledModels: current.nextSelectors });
+    }
+    if (current.hasCredential && !options.replaceKey) return registration;
+    if (options.replaceKey && !current.canReplaceKey) throw problem('PI_NATIVE_PROFILE_CHANGED');
+    const nextCredential = { ...current.credential, type: 'api_key', key: apiKey };
+    async function commitKey() {
+      await options.beforeWrite?.('auth'); check();
+      const latestAuth = await jsonFile(authPath);
+      if (hash(kimiCredential(latestAuth) ?? null) !== hash(current.credential ?? null)) throw problem('PI_NATIVE_PROFILE_CHANGED');
+      // Preserve unrelated credentials even if an editor added one while we held the lock.
+      await atomicJson(authPath, { ...latestAuth, [PROVIDER]: nextCredential });
+    }
+    if (options.replaceKey && !current.owned) {
+      // A manually configured profile keeps its transport settings and ownership.
+      await commitKey();
+      log('key-commit', 'success');
       return registration;
     }
-    if (!apiKey) throw problem('PI_NATIVE_KEY_REQUIRED');
-    if (current.provider?.baseUrl !== undefined && current.provider.baseUrl !== BASE_URL && !current.owned) throw problem('PI_NATIVE_PROFILE_CHANGED');
     if (!await regular(ownerRoot, true)) await mkdir(ownerRoot, { recursive: true, mode: 0o700 });
-    const nextCredential = { type: 'api_key', key: apiKey }; apiKey = undefined;
     const nextHash = hash(nextCredential);
     const owner: Owner = { schema: 1, agentDir: directory, credentialHash: current.fingerprint, pendingHash: nextHash };
-    await atomicJson(ownerPath(ownerRoot, directory), owner);
-    if (current.provider?.baseUrl !== BASE_URL) {
+    await atomicJson(nativePiOwnerPath(ownerRoot, directory), owner);
+    if (current.provider?.baseUrl !== KIMI_PI_BASE_URL) {
       await options.beforeWrite?.('models'); check();
       // Detect a manual editor that ignored the cooperative lock before publication.
       await checkModelsSnapshot(modelsPath, current.modelsRaw);
-      await backupDamagedModels(modelsPath, current);
-      const merged = { ...current.models, providers: { ...(current.models.providers ?? {}), [PROVIDER]: { ...(current.provider ?? {}), baseUrl: BASE_URL } } };
+      const merged = { ...current.models, providers: { ...(current.models.providers ?? {}), [PROVIDER]: { ...(current.provider ?? {}), baseUrl: KIMI_PI_BASE_URL } } };
       await atomicJson(modelsPath, merged);
     }
-    await options.beforeWrite?.('auth'); check();
-    const latestAuth = await jsonFile(authPath);
-    if (hash(kimiCredential(latestAuth) ?? null) !== hash(current.credential ?? null)) throw problem('PI_NATIVE_PROFILE_CHANGED');
-    // Preserve unrelated credentials even if an editor added one while we held the lock.
-    await atomicJson(authPath, { ...latestAuth, [PROVIDER]: nextCredential });
+    if (!options.replaceKey) await updateScope();
+    await commitKey();
     await options.beforeWrite?.('owner'); check();
-    await atomicJson(ownerPath(ownerRoot, directory), { schema: 1, agentDir: directory, credentialHash: nextHash });
+    await atomicJson(nativePiOwnerPath(ownerRoot, directory), { schema: 1, agentDir: directory, credentialHash: nextHash });
     log('key-commit', 'success');
     return registration;
   } catch (error) {
@@ -255,5 +251,5 @@ export async function prepareNativeKimiPi(ownerRoot: string, apiKey: string | un
     if ((error as NodeJS.ErrnoException).code === 'ELOCKED') throw problem('PI_NATIVE_BUSY');
     if (error instanceof Error && /^PI_NATIVE_[A-Z_]+$/.test(error.message)) throw error;
     throw problem('PI_NATIVE_PROFILE_BLOCKED');
-  } finally { apiKey = undefined; try { await releaseModels?.(); } finally { await releaseAuth?.(); } }
+  } finally { for (const release of releases.reverse()) await release().catch(() => {}); }
 }

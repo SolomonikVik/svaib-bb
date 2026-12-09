@@ -7,8 +7,8 @@ import type { HarnessTarget } from './harness-maintenance';
 import { nativeCommand } from './native-command';
 
 type Scope = 'user' | 'project' | 'local';
-type Preference = { disabled: boolean; scope: Scope };
-type ClaudeSettings = { enabledPlugins?: Record<string, boolean> };
+type Preference = { disabled: boolean; scope: Scope; hooksDisabled?: true };
+type ClaudeSettings = { enabledPlugins?: Record<string, boolean>; disableAllHooks?: boolean; allowManagedHooksOnly?: boolean };
 type ClaudeSource = { source: string; settings: ClaudeSettings };
 const scopes = [['local', 'localSettings'], ['project', 'projectSettings'], ['user', 'userSettings']] as const;
 
@@ -18,7 +18,8 @@ function claudePreference(effective: ClaudeSettings, sources: ClaudeSource[]): P
   const activeScope = enabled === undefined ? undefined : scopes.find(([, name]) => flags.get(name) === enabled)?.[0];
   // A new user-scope install would overwrite a global opt-out even if the
   // project (or managed policy) explicitly enables this plugin here.
-  return { disabled: enabled === false, scope: activeScope ?? (flags.get('userSettings') === false ? 'local' : 'user') };
+  return { disabled: enabled === false, scope: activeScope ?? (flags.get('userSettings') === false ? 'local' : 'user'),
+    ...(effective.disableAllHooks === true || effective.allowManagedHooksOnly === true ? { hooksDisabled: true as const } : {}) };
 }
 
 async function claudeFiles(configRoot: string, cwd: string) {
@@ -30,8 +31,10 @@ async function claudeFiles(configRoot: string, cwd: string) {
     try { sources.push({ source, settings: JSON.parse(await readFile(path, 'utf8')) }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Не удалось проверить настройку включения svaib в профиле Claude Code.'); }
   }
-  const effective = Object.assign({}, ...sources.map(s => s.settings.enabledPlugins));
-  return claudePreference({ enabledPlugins: effective }, sources);
+  const effective = Object.assign({}, ...sources.map(s => s.settings), {
+    enabledPlugins: Object.assign({}, ...sources.map(s => s.settings.enabledPlugins)),
+  });
+  return claudePreference(effective, sources);
 }
 
 export async function harnessInstallPreference(provider: 'codex' | 'claude', configRoot: string, cwd: string,

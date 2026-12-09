@@ -8,7 +8,7 @@ The compatibility preflight selects the latest stable patch of the current BB De
 
 ### Versions and artifacts
 
-The Git tag matches the source manifest and identifies one release. It reserves three consecutive stable npm patch numbers, even if fewer variants are built. For example, source tag `v0.12.3` reserves npm versions `0.12.3–0.12.5`. Targets use them in ascending BB order. The next patch release starts at `v0.12.6` or later. Planning and publication reject overlapping Git tags. Choose the base tag above the highest published stable npm version. Each variant contains its source Git tag, commit, and BB/SDK pair in `npm-release.json`.
+The local source manifest sets the base version. The Git export preserves it, and the Git tag must match it. One release reserves three consecutive stable npm patch numbers, even if fewer variants are built. For example, source version `0.14.0` and tag `v0.14.0` reserve npm versions `0.14.0–0.14.2`. Targets use them in ascending BB order. The next patch release starts at `v0.14.3` or later. Planning and publication reject overlapping Git tags. Choose the base tag above the highest published stable npm version. Each variant contains its source Git tag, commit, and BB/SDK pair in `npm-release.json`.
 
 CI builds the variants in parallel on Linux with the exact BB builder and SDK dependency for each target. The lockfile is updated only in the build copy. In new releases, `engines.bb` declares the target as a minimum with no upper bound. `engines.bbPluginSdk` declares the exact build SDK as the minimum and excludes subsequent SDK majors. For example, the BB 0.51.0 variant declares `>=0.51.0` and `>=0.6.216 <1.0.0`. The build metadata still records the exact BB and SDK versions.
 

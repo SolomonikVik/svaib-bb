@@ -1,17 +1,21 @@
 @import "./cabinet.css";
 
+.svb-setup-parts { display: grid; gap: 8px; margin-top: 20px; }
+.svb-setup-models { padding: 12px 0 4px; }
+.svb-setup-models h3 { font-size: 15px; font-weight: 600; }
+.svb-kimi .svb-setup-models p { margin: 4px 0 0; }
+.svb-setup-part {
+  min-width: 0; border: 1px solid var(--svaib-line); border-radius: 9px;
+  background: var(--svaib-bg); font-size: 13px;
+}
+.svb-setup-part > summary { padding: 12px 16px; cursor: pointer; font-weight: 550; overflow-wrap: anywhere; }
+.svb-setup-part > summary::marker { color: var(--svaib-muted); }
+.svb-setup-body { padding: 0 16px 16px; }
+.svb-setup-body > section > p:first-child, .svb-setup-body > p:first-child { margin-top: 0; }
+.svb-kimi form { margin-top: 12px; }
 .svb-kimi textarea { font: 12px/1.5 monospace; resize: vertical; margin: 12px 0; }
-.svb-kimi-link { display: inline-block; color: var(--svaib-accent); margin: 12px 16px 0 0; text-underline-offset: 4px; }
-.svb-kimi-footer, .svb-kimi-actions { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-top: 20px; }
-.svb-kimi-footer { padding-top: 12px; border-top: 1px solid var(--svaib-line); }
-.svb-kimi details { margin-top: 16px; font-size: 13px; }
-.svb-kimi summary { cursor: pointer; }
-
-.svb-kimi-progress ol { list-style: none; margin: 20px 0 0; padding: 0; display: grid; gap: 12px; font-size: 13px; }
-.svb-kimi-progress li { display: flex; align-items: center; gap: 10px; color: var(--svaib-muted); }
-.svb-kimi-progress li[aria-current], .svb-kimi-progress li.done { color: var(--svaib-ink); }
-.svb-kimi-progress li[aria-current] { font-weight: 600; }
-.svb-kimi-progress li > span { width: 22px; height: 22px; display: grid; place-items: center; flex-shrink: 0; }
-.svb-kimi-progress .svb-kimi-spinner { box-sizing: border-box; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; font-size: 0; animation: svb-kimi-spin 1s linear infinite; }
-@keyframes svb-kimi-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .svb-kimi-progress .svb-kimi-spinner { animation: none; } }
+.svb-kimi-link { justify-self: start; color: var(--svaib-accent); text-underline-offset: 4px; }
+.svb-kimi-footer, .svb-kimi-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 12px; }
+.svb-kimi form .svb-kimi-actions { margin-top: 0; }
+.svb-kimi-footer { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--svaib-line); }
+.svb-kimi-footer > :last-child { margin-inline-start: auto; }

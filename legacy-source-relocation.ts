@@ -167,31 +167,17 @@ export function piLocalSourcePath(settingsPath: string, source: string): string 
 }
 
 export async function rebasePiSources(settingsPath: string, pluginRoot: string, persistentRoot: string,
-  { beforeChange, copiedProfile }: { beforeChange?: (source: string) => Promise<void>; copiedProfile?: { source: string; target: string } } = {}) {
+  { beforeChange }: { beforeChange?: (source: string) => Promise<void> } = {}) {
   let settings; try { settings = await object(settingsPath); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
-  const fromSettings = copiedProfile ? join(copiedProfile.source, relative(copiedProfile.target, settingsPath)) : settingsPath;
-  const packages = [...(settings.packages ?? [])];
-  let changed = false;
-  for (const [index, entry] of packages.entries()) {
+  for (const entry of settings.packages ?? []) {
     const source = typeof entry === 'string' ? entry : entry?.source;
     if (typeof source !== 'string') continue;
-    const local = piLocalSourcePath(fromSettings, source);
-    if (!local) continue;
-    let target: string | null = null;
-    if (inside(pluginRoot, local)) {
-      await beforeChange?.(source);
-      target = await relocateLegacyPackage(local, pluginRoot, persistentRoot);
-    }
-    if (copiedProfile) {
-      const { source: from, target: to } = copiedProfile;
-      target ??= local === from || inside(from, local) ? resolve(to, relative(from, local)) : local;
-      if (target === piLocalSourcePath(settingsPath, source)) continue;
-      packages[index] = typeof entry === 'string' ? target : { ...entry, source: target };
-      changed = true;
-    } else if (target) replaceRegistration({ settingsPath, oldSource: source, packageRoot: target });
+    const local = piLocalSourcePath(settingsPath, source);
+    if (!local || !inside(pluginRoot, local)) continue;
+    await beforeChange?.(source);
+    const target = await relocateLegacyPackage(local, pluginRoot, persistentRoot);
+    if (target) replaceRegistration({ settingsPath, oldSource: source, packageRoot: target });
   }
-  // A copied profile is still staged under prepareStandalonePath's lock.
-  if (changed) await writeFile(settingsPath, JSON.stringify({ ...settings, packages }, null, 2) + '\n');
 }
 
 export async function relocatedPiPackage(source: string, persistentRoot: string) {

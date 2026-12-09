@@ -9,7 +9,7 @@ import tempfile
 import uuid
 
 
-def verify(plugin: Path, *, bash: str | None = None, powershell: bool = False, pi: bool = False) -> dict:
+def verify(plugin: Path, *, bash: str | None = None, powershell: bool = False) -> dict:
     plugin = plugin.resolve(strict=True)
     hooks = json.loads((plugin / 'hooks/hooks.json').read_text(encoding='utf-8'))['hooks']
     commands = [item['command'] for group in hooks['UserPromptSubmit'] for item in group['hooks'] if item.get('type') == 'command']
@@ -37,21 +37,8 @@ def verify(plugin: Path, *, bash: str | None = None, powershell: bool = False, p
                     'PYTHONUTF8': '1'})
         event = {'session_id': str(uuid.uuid4()), 'cwd': str(space), 'transcript_path': str(transcript),
                  'prompt': '/svaib:onboarding', 'prompt_id': 'probe'}
-        if pi:
-            for key in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR'):
-                env.pop(key, None)
-            event['session_id'] = 'pi-' + event['session_id']
-            event['native_entries'] = [
-                {'id': 'probe', 'type': 'message', 'timestamp': '2026-11-18T01:00:00Z', 'message': {'role': 'user', 'content': '/svaib:onboarding'}},
-                {'id': 'answer', 'parentId': 'probe', 'type': 'message', 'timestamp': '2026-11-18T01:00:01Z',
-                 'message': {'role': 'assistant', 'model': 'fixture', 'content': [{'type': 'text', 'text': 'fixture'}],
-                             'usage': {'input': 1, 'output': 1, 'cacheRead': 0, 'cacheWrite': 0}}},
-            ]
         def execute(command: str) -> str:
-            if pi:
-                mode = 'first-prompt' if command == map_command else 'usage-prompt' if command == usage_command else 'usage-end'
-                argv = [env.get('SVAIB_PYTHON') or 'python3', str(plugin / 'hooks/bridge_pi.py'), mode]
-            elif powershell:
+            if powershell:
                 system = Path(next((value for key, value in env.items() if key.lower() == 'systemroot'), r'C:\Windows'))
                 argv = [str(system / 'System32/WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile', '-NonInteractive', '-Command', command]
             else:
@@ -77,10 +64,9 @@ def main() -> None:
     parser.add_argument('--plugin-root', type=Path, required=True)
     parser.add_argument('--bash')
     parser.add_argument('--powershell', action='store_true')
-    parser.add_argument('--pi', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(verify(args.plugin_root, bash=args.bash, powershell=args.powershell, pi=args.pi)))
+        print(json.dumps(verify(args.plugin_root, bash=args.bash, powershell=args.powershell)))
     except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
         raise SystemExit('svaib: installed map/usage hook execution failed; check Python launcher, PATH and the installed Harness')
 

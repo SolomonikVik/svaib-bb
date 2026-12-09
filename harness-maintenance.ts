@@ -2,13 +2,14 @@ import { spawnNativeCommand } from './native-command';
 import { hostCodexRoot, nativeHookAutomaticForProfile, withCodexHooks, withCodexProfileWriter } from './account/hook-native';
 import { inspectHooks } from './account/hook-trust';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
-import { readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { ownedLegacyMarketplace, piLocalSourcePath, rebasePiSources, relocatedPiPackage } from './legacy-source-relocation';
 
 import { experimental_hostToolchain as toolchain } from '@get-bb/plugin-sdk/process';
-import { kimiPiCli } from './kimi-pi-host';
 import { replaceRegistration } from './scripts/replace-pi-registration.mjs';
 import { preserveCodexSkillChoices } from './codex-skill-preferences';
 import { onboardingContract } from './onboarding-contract';
@@ -17,7 +18,8 @@ import { HARNESS_SOURCE, PI_HARNESS_SOURCE, officialGit } from './harness-source
 export { HARNESS_SOURCE, PI_HARNESS_SOURCE } from './harness-source';
 
 export type HarnessTarget = { provider: 'codex' | 'claude-code' | 'acp-claude-kimi' | 'pi'; executable: string; args?: string[]; cwd: string; configRoot?: string };
-export type MaintenanceResult = { state: 'installed' | 'updated' | 'checked' | 'unchanged' | 'skipped'; message: string; version?: string; pluginRoot?: string };
+export type MaintenanceResult = { state: 'installed' | 'updated' | 'checked' | 'unchanged' | 'skipped' | 'removed'; message: string; version?: string; pluginRoot?: string; reason?: 'not-installed' | 'damaged' };
+type MaintainOptions = { update: boolean; trust: boolean; install: boolean; reset?: true };
 export type NativeRun = (args: string[], env: NodeJS.ProcessEnv) => Promise<unknown>;
 
 /** Bounded native manager calls. No credentials, CLI output or model calls leave this process. */
@@ -47,7 +49,7 @@ export function nativeManager(target: HarnessTarget, signal: AbortSignal): Nativ
   });
 }
 
-async function piIdle(signal: AbortSignal) {
+export async function piIdle(signal: AbortSignal) {
   const windows = process.platform === 'win32';
   const executable = windows ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : '/bin/ps';
   const args = windows ? ['-NoProfile', '-NonInteractive', '-Command', '$ErrorActionPreference = "Stop"; Get-CimInstance Win32_Process | Where-Object {$_.ProcessId -ne $PID} | ForEach-Object {"$($_.Name) $($_.CommandLine)"}']
@@ -68,7 +70,7 @@ async function piIdle(signal: AbortSignal) {
         if (/^pi(?:\.exe)?$/i.test(name) || /^pi(?:\s|$)/.test(args)) return true;
         if (!/^(?:node|nodejs|bun)(?:\.exe)?$/i.test(name)) return false;
         if (windows && !args.trim()) return true; // CIM may hide a process's command line.
-        return /@earendil-works[\\/]pi-coding-agent[\\/]|[\\/]pi(?:\.(?:cmd|exe))?["']?(?:\s|$)|[\\/]kimi-pi[\\/]launch\.mjs/.test(args);
+        return /@earendil-works[\\/]pi-coding-agent[\\/]|[\\/]pi(?:\.(?:cmd|exe))?["']?(?:\s|$)/.test(args);
       }));
     });
   });
@@ -78,8 +80,38 @@ async function piManifest(root: string) {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   if (manifest.name !== 'svaib-plugin' || !manifest.pi?.extensions?.includes('./plugins/svaib/pi/extension.ts')
     || !manifest.pi?.skills?.includes('./plugins/svaib/skills')) throw new Error('Установленный пакет Pi не соответствует Harness svaib.');
+  for (const name of ['pi/extension.ts', 'skills/onboarding/SKILL.md'])
+    if (!(await lstat(join(root, 'plugins/svaib', name))).isFile()) throw new Error('Установленный пакет Pi неполный.');
   createRequire(join(root, 'package.json')).resolve('pi-subagents');
   return manifest;
+}
+
+const exec = promisify(execFile);
+async function removablePiCheckout(root: string, directory: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  try {
+    if (!isAbsolute(root) || !(await lstat(root)).isDirectory() || !(await lstat(join(root, '.git'))).isDirectory()) return false;
+    const cwd = await realpath(root);
+    const inside = relative(await realpath(directory), cwd);
+    if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return false;
+    const gitName = process.platform === 'win32' ? 'git.exe' : 'git';
+    const git = toolchain.resolve(gitName, { env }) ?? (await toolchain.refresh(), toolchain.resolve(gitName));
+    if (!git || !isAbsolute(git)) return false;
+    const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
+    const run = async (...args: string[]) => (await exec(git, ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
+      { cwd, env: gitEnv, signal, windowsHide: true, timeout: 5_000, maxBuffer: 256 * 1024 })).stdout;
+    const origin = (await run('config', '--local', '--get-all', 'remote.origin.url')).trim();
+    if (!/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/i.test(origin) || !officialGit(origin)) return false;
+    const [top, head] = (await run('rev-parse', '--show-toplevel', 'HEAD')).trimEnd().split(/\r?\n/);
+    if (relative(cwd, await realpath(top)) || !/^[a-f0-9]{40,64}$/.test(head)) return false;
+    if (!(await run('for-each-ref', `--points-at=${head}`, 'refs/remotes/origin')).trim()) return false;
+    // Pi installs npm dependencies in this checkout, and Python hooks create bytecode caches.
+    // Allow these generated paths only when Git does not track them.
+    const status = await run('status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignored=matching', '--ignore-submodules=none');
+    return status.split('\0').every(row => !row || /^(?:\?\?|!!) (?:node_modules\/|package-lock\.json|plugins\/svaib\/.+\/__pycache__\/)$/u.test(row));
+  } catch {
+    signal.throwIfAborted();
+    return false;
+  }
 }
 
 // Use the selected Pi's package manager for staging and resource filtering. Neither operation changes registrations.
@@ -93,6 +125,10 @@ const piPackageProgram = `
   const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: projectTrusted || action === 'filters' && scope === 'project' });
   const manager = new sdk.DefaultPackageManager({ cwd, agentDir, settingsManager });
   if (action === 'path') console.log(JSON.stringify({ root: manager.getInstalledPath(source, scope) }));
+  else if (action === 'remove') {
+    await manager.removeAndPersist(source, { local: false });
+    console.log(JSON.stringify({ root: manager.getInstalledPath(source, scope) }));
+  }
   else if (action === 'install' && scope === 'project' && !projectTrusted) console.log(JSON.stringify({ needsProjectTrust: true }));
   else if (action === 'install') {
     await manager.install(source, { local: scope === 'project' });
@@ -107,12 +143,11 @@ const piPackageProgram = `
   }
 `;
 type PiPackageRequest = (target: HarnessTarget, env: NodeJS.ProcessEnv, signal: AbortSignal,
-  source: string, project: boolean, action: 'install' | 'filters' | 'path') => Promise<{ root?: string; enabled?: boolean }>;
+  source: string, project: boolean, action: 'install' | 'filters' | 'path' | 'remove') => Promise<{ root?: string; enabled?: boolean }>;
 const piPackageRequest: PiPackageRequest = async (target, env, signal, source, project, action) => {
-  const managed = target.args?.[0];
-  const cli = managed ? kimiPiCli(dirname(managed)) : await realpath(target.executable);
+  const cli = await realpath(target.executable);
   await toolchain.refresh();
-  const node = managed ? target.executable : toolchain.resolve('node');
+  const node = toolchain.resolve('node');
   if (!node || !isAbsolute(node)) throw new Error('Для проверки пакета Pi нужен Node выбранного профиля.');
   const run = nativeManager({ ...target, executable: node, args: [] }, signal);
   const result = await run(['--experimental-import-meta-resolve', '--input-type=module', '-e', piPackageProgram,
@@ -122,21 +157,21 @@ const piPackageRequest: PiPackageRequest = async (target, env, signal, source, p
   return result;
 };
 
-async function piListing(run: NativeRun, env: NodeJS.ProcessEnv, source: string) {
-  const output = await run(['list'], env);
+function piListingSource(output: unknown, source: string) {
   if (typeof output !== 'string') throw new Error('Не удалось прочитать штатный список пакетов Pi.');
   const lines = output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/);
   const index = lines.findIndex(line => line.trim().replace(/ \(filtered\)$/, '') === source);
   const path = index >= 0 && lines[index + 1]?.trim();
   return { visible: index >= 0, filtered: index >= 0 && lines[index].trimEnd().endsWith(' (filtered)'), root: path && isAbsolute(path) ? path : undefined };
 }
+const piListing = async (run: NativeRun, env: NodeJS.ProcessEnv, source: string) => piListingSource(await run(['list'], env), source);
 
-async function maintainPi(target: HarnessTarget, options: { update: boolean; install: boolean }, signal: AbortSignal,
-  dependencies: { run?: NativeRun; piIdle?: () => Promise<boolean>; piPackage?: PiPackageRequest; legacyPluginRoot?: string; persistentRoot?: string }) : Promise<MaintenanceResult> {
-  if (process.env.BB_PI_BRIDGE_COMMAND && process.env.BB_PI_BRIDGE_COMMAND !== target.executable)
+async function maintainPi(target: HarnessTarget, options: MaintainOptions, signal: AbortSignal,
+  dependencies: { run?: NativeRun; piIdle?: () => Promise<boolean>; piPackage?: PiPackageRequest; legacyPluginRoot?: string; persistentRoot?: string; runtimeEnv?: NodeJS.ProcessEnv }) : Promise<MaintenanceResult> {
+  if (target.args?.length || process.env.BB_PI_BRIDGE_COMMAND && process.env.BB_PI_BRIDGE_COMMAND !== target.executable)
     return { state: 'skipped', message: 'Пользовательский launcher Pi сохранён. Для обновления нужен его подтверждённый профиль.' };
   const directory = target.configRoot ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
-  const env = { ...process.env, PI_CODING_AGENT_DIR: directory };
+  const env = { ...process.env, ...dependencies.runtimeEnv, PI_CODING_AGENT_DIR: directory };
   const run = dependencies.run ?? nativeManager(target, signal);
   const projectSettings = join(target.cwd, '.pi', 'settings.json');
   const hiddenProject = 'Штатный Pi не показывает этот пакет проекта. Проверь, какой проект и профиль открыты в Pi.';
@@ -148,6 +183,7 @@ async function maintainPi(target: HarnessTarget, options: { update: boolean; ins
       } });
   }
   const declarations: { source: string; project: boolean; filtered: boolean; legacySettings?: string }[] = [];
+  const unknownSources = new Set<string>();
   let otherSource = false;
   for (const path of [join(directory, 'settings.json'), projectSettings]) {
     let settings;
@@ -162,27 +198,62 @@ async function maintainPi(target: HarnessTarget, options: { update: boolean; ins
           declarations.push({ source, filtered, project: path === projectSettings, legacySettings: path }); continue;
         }
         if (source.includes('svaib-plugin')) otherSource = true;
+        else if (!localPath) unknownSources.add(source);
         if (localPath) {
           try { if (JSON.parse(await readFile(join(localPath, 'package.json'), 'utf8')).name === 'svaib-plugin') otherSource = true; } catch { /* Unknown packages are not ours to repair. */ }
         }
       }
     }
   }
+  if (!otherSource && unknownSources.size) {
+    const inventory = await run(['list'], env);
+    for (const candidate of unknownSources) {
+      const { root } = piListingSource(inventory, candidate);
+      if (!root) continue;
+      const manifest = await readFile(join(root, 'package.json'), 'utf8').then(JSON.parse, error => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (manifest?.name === 'svaib-plugin') { otherSource = true; break; }
+    }
+  }
   if (otherSource) return { state: 'skipped', message: 'Существующий источник Harness Pi сохранён. Его перенос требует отдельной проверки native-регистрации и фильтров.' };
   if (declarations.length > 1) return { state: 'skipped', message: 'В Pi несколько источников svaib. Сохрани scope и выбери нужный в штатном менеджере.' };
   const existing = declarations[0];
+  if (options.reset) {
+    if (existing && (existing.source !== PI_HARNESS_SOURCE || existing.project || existing.filtered))
+      return { state: 'skipped', message: 'Установка svaib использует другой источник, проект или фильтры. Она сохранена.' };
+    const manage = dependencies.piPackage ?? piPackageRequest;
+    const { root } = await manage(target, env, signal, PI_HARNESS_SOURCE, false, 'path');
+    if (!existing && !root) return absentPackage;
+    if (!await (dependencies.piIdle ?? (() => piIdle(signal)))())
+      return { state: 'skipped', message: 'Закрой процессы Pi перед сбросом пакета.' };
+    if (root && !await removablePiCheckout(root, directory, env, signal))
+      return { state: 'skipped', message: 'Копия svaib в Pi сохранена. Не удалось подтвердить её источник или отсутствие локальных изменений.' };
+    const removed = await manage(target, env, signal, PI_HARNESS_SOURCE, false, 'remove');
+    if (removed.root || (await piListing(run, env, PI_HARNESS_SOURCE)).visible)
+      throw new Error('Pi не подтвердил удаление пакета.');
+    return removedPackage;
+  }
   let source = existing?.source ?? PI_HARNESS_SOURCE;
   let state: MaintenanceResult['state'] = 'unchanged';
   let previousVersion: string | undefined;
-  if (!existing && !options.install) return { state: 'skipped', message: 'Harness ещё не установлен в этом профиле Pi.' };
+  if (!existing && !options.install) return { state: 'skipped', reason: 'not-installed', message: 'Harness ещё не установлен в этом профиле Pi.' };
   const previous = existing && await piListing(run, env, source);
   if (existing?.project && !previous?.visible) return { state: 'skipped', message: hiddenProject };
+  const confirmEnabled = async (filtered: boolean, version?: string): Promise<MaintenanceResult | undefined> => {
+    if (!filtered) return;
+    const result = await (dependencies.piPackage ?? piPackageRequest)(target, env, signal, source, existing?.project ?? false, 'filters');
+    if (!result.enabled) return { state: 'skipped', ...(version ? { version } : {}),
+      message: 'В выбранном профиле фильтры Pi отключают расширение svaib или скилл onboarding.' };
+  };
   let update = options.update && (options.install || !existing?.legacySettings);
   if (previous?.root && update) {
     try {
       previousVersion = (await piManifest(previous.root)).version;
       if (options.install && !existing?.legacySettings) {
-        await onboardingContract(join(previous.root, 'plugins', 'svaib'));
+        const plugin = join(previous.root, 'plugins', 'svaib');
+        await onboardingContract(plugin);
         update = false;
       }
     } catch { /* Native update can repair an incomplete or incompatible package in an idle profile. */ }
@@ -194,6 +265,10 @@ async function maintainPi(target: HarnessTarget, options: { update: boolean; ins
     if (checkout) return { state: 'skipped', message: 'В профиле Pi остались файлы Harness без регистрации. Проверь источник и версию в штатном менеджере Pi перед повторной установкой.' };
     if (existing && !await (dependencies.piIdle ?? (() => piIdle(signal)))())
       return { state: 'skipped', message: 'Заверши процессы Pi, использующие этот профиль, и повтори подготовку в окне обслуживания.' };
+    if (existing && !existing.legacySettings && previousVersion !== undefined) {
+      const disabled = await confirmEnabled(!!(previous && previous.filtered || existing.filtered));
+      if (disabled) return disabled;
+    }
     // Native update finds the scope from the registered source in this cwd.
     if (existing?.legacySettings) {
       const project = existing.project;
@@ -207,13 +282,14 @@ async function maintainPi(target: HarnessTarget, options: { update: boolean; ins
     state = existing ? 'updated' : 'installed';
   }
   const { root, filtered } = state === 'unchanged' && previous ? previous : await piListing(run, env, source);
-  if (!root || !isAbsolute(root)) throw new Error('Штатный Pi не подтвердил установленный путь Harness.');
-  const manifest = await piManifest(root);
-  if (filtered || existing?.filtered) {
-    const result = await (dependencies.piPackage ?? piPackageRequest)(target, env, signal, source, existing?.project ?? false, 'filters');
-    if (!result.enabled) return { state: 'skipped', version: manifest.version,
-      message: 'В выбранном профиле фильтры Pi отключают расширение svaib или скилл onboarding.' };
-  }
+  const damaged = { state: 'skipped' as const, reason: 'damaged' as const,
+    message: 'Пакет svaib в Pi зарегистрирован, но неполный. Восстанови его из текущего источника.' };
+  if (!root || !isAbsolute(root)) return damaged;
+  let manifest;
+  try { manifest = await piManifest(root); }
+  catch { signal.throwIfAborted(); return damaged; }
+  const disabled = await confirmEnabled(!!(filtered || existing?.filtered), manifest.version);
+  if (disabled) return disabled;
   if (state === 'updated' && !existing?.legacySettings && previousVersion === manifest.version) state = 'checked';
   return { state, message: 'Harness Pi подтверждён штатным менеджером. Новый процесс загрузит установленную версию.',
     version: manifest.version, pluginRoot: join(root, 'plugins', 'svaib') };
@@ -252,14 +328,14 @@ async function claudeLegacyScope(root: string, cwd: string, source: string) {
   return scopes.length === 1 ? scopes[0] : undefined;
 }
 
-async function maintainHarnessInside(target: HarnessTarget, options: { update: boolean; trust: boolean; install: boolean }, signal: AbortSignal,
-  dependencies: { run?: NativeRun; preserveSkillChoices?: typeof preserveCodexSkillChoices; installPreference?: typeof harnessInstallPreference; trust?: typeof nativeHookAutomaticForProfile; hookRoot?: () => Promise<string | undefined>; piIdle?: () => Promise<boolean>; piPackage?: PiPackageRequest; legacyPluginRoot?: string; persistentRoot?: string } = {}): Promise<MaintenanceResult> {
+async function maintainHarnessInside(target: HarnessTarget, options: MaintainOptions, signal: AbortSignal,
+  dependencies: { run?: NativeRun; preserveSkillChoices?: typeof preserveCodexSkillChoices; installPreference?: typeof harnessInstallPreference; trust?: typeof nativeHookAutomaticForProfile; hookRoot?: () => Promise<string | undefined>; piIdle?: () => Promise<boolean>; piPackage?: PiPackageRequest; legacyPluginRoot?: string; persistentRoot?: string; runtimeEnv?: NodeJS.ProcessEnv } = {}): Promise<MaintenanceResult> {
   if (!isAbsolute(target.executable) || !isAbsolute(target.cwd) || target.configRoot && !isAbsolute(target.configRoot)) throw new Error('Не подтверждён профиль Harness.');
   if (target.provider === 'pi') return maintainPi(target, options, signal, dependencies);
   const codex = target.provider === 'codex';
   const root = target.configRoot ?? (codex ? hostCodexRoot() : target.provider === 'acp-claude-kimi' && target.args?.[0]
     ? join(dirname(target.args[0]), 'claude') : process.env.CLAUDE_CONFIG_DIR) ?? join(homedir(), codex ? '.codex' : '.claude');
-  const env = { ...process.env, [codex ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']: root };
+  const env = { ...process.env, ...dependencies.runtimeEnv, [codex ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']: root };
   const run = dependencies.run ?? nativeManager(target, signal);
   const inventory = async () => {
     const raw = await run(['plugin', 'list', '--json'], env) as any;
@@ -272,7 +348,7 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
   let state: MaintenanceResult['state'] = 'unchanged';
   const previousVersion = rows[0]?.version;
   const itemBefore = rows[0];
-  if (!itemBefore && !options.install) return { state: 'skipped', message: 'Harness ещё не установлен в этом профиле.' };
+  if (!itemBefore && !options.install) return { state: 'skipped', reason: 'not-installed', message: 'Harness ещё не установлен в этом профиле.' };
   const preference = itemBefore ? null :
     await (dependencies.installPreference ?? harnessInstallPreference)(codex ? 'codex' : 'claude', root, target.cwd, target, signal);
   if (itemBefore?.enabled === false || itemBefore?.installed === false || preference?.disabled)
@@ -280,6 +356,15 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
   const installScope = preference?.scope ?? 'user';
   const source = await marketplaceSource(codex, itemBefore, run, env);
   const keepSource: MaintenanceResult = { state: 'skipped', message: 'У svaib в этом профиле другой источник. Проверь его в штатном менеджере.' };
+  if (options.reset) {
+    if (!source.official) return keepSource;
+    if (!codex && itemBefore.scope !== 'user')
+      return { state: 'skipped', message: 'Проектная или нераспознанная установка пакета сохранена.' };
+    await run(codex ? ['plugin', 'remove', 'svaib@svaib', '--json']
+      : ['plugin', 'uninstall', 'svaib@svaib', '--scope', 'user', '--keep-data', '--json'], env);
+    if ((await inventory()).some(row => row.installed !== false)) throw new Error('Харнесс не подтвердил удаление пакета.');
+    return removedPackage;
+  }
   const addingMarketplace = source.missing && !itemBefore;
   if (!source.official && !addingMarketplace &&
     !await ownedLegacyMarketplace(source.local, codex ? 'codex' : 'claude', dependencies.legacyPluginRoot, dependencies.persistentRoot)) return keepSource;
@@ -320,7 +405,7 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
     { executable: target.executable, cwd: target.cwd }, signal, root);
   const item = rows[0];
   if (state === 'updated' && (typeof previousVersion !== 'string' || item.version === previousVersion)) state = 'checked';
-  const pluginRoot = !codex ? item.installPath : !options.install ? undefined : await (dependencies.hookRoot ?? (() => withCodexHooks({ executable: target.executable, cwd: target.cwd }, signal, async rpc => {
+  const pluginRoot = !codex ? item.installPath : !options.install || !options.trust ? undefined : await (dependencies.hookRoot ?? (() => withCodexHooks({ executable: target.executable, cwd: target.cwd }, signal, async rpc => {
     const review = await inspectHooks(rpc, target.cwd);
     const roots = [...new Set(review.hooks.map(hook => dirname(dirname(hook.sourcePath))))];
     if (roots.length !== 1 || review.hooks.some(hook => hook.trustStatus !== 'trusted')) throw new Error('Хуки svaib ещё не подключены в этом профиле.');
@@ -332,6 +417,9 @@ async function maintainHarnessInside(target: HarnessTarget, options: { update: b
     ...(typeof item.version === 'string' ? { version: item.version } : {}),
     ...(typeof pluginRoot === 'string' ? { pluginRoot } : {}) };
 }
+
+const removedPackage: MaintenanceResult = { state: 'removed', message: 'Пакет svaib снят. Его можно установить заново в мастере.' };
+const absentPackage: MaintenanceResult = { state: 'skipped', reason: 'not-installed', message: 'Пакет svaib не установлен.' };
 
 const managerJobs = new Map<string, Promise<MaintenanceResult>>();
 /** Serialize native managers for one profile, including foreground and idle checks. */

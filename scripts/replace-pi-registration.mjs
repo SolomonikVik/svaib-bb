@@ -2,8 +2,6 @@
 import { lstatSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { isAbsolute, dirname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseArgs } from 'node:util';
-import { pathToFileURL } from 'node:url';
 import lockfile from 'proper-lockfile';
 
 function atomicWrite(path, text, mode) {
@@ -51,19 +49,5 @@ export function replaceRegistration({ settingsPath, oldSource, packageRoot, nati
     return { changed: true };
   } finally {
     release();
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try {
-    const { values } = parseArgs({ options: {
-      settings: { type: 'string' }, 'old-source': { type: 'string' }, 'package-root': { type: 'string' },
-    } });
-    console.log(JSON.stringify(replaceRegistration({
-      settingsPath: values.settings ?? '', oldSource: values['old-source'], packageRoot: values['package-root'] ?? '',
-    })));
-  } catch {
-    console.error('Pi registration replacement refused; preserve the previous profile and inspect the selected scope.');
-    process.exitCode = 1;
   }
 }

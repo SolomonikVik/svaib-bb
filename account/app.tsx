@@ -140,11 +140,10 @@ export function AccountPage({ production = false, preparationPanels, workspaces 
     finally { setBusy(false); }
   }
   function startLogin() {
-    // The OAuth callback listens on the BB server's loopback. A remote
-    // client still needs the browser on that host to receive the callback.
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
-    // Reserve the tab during the click, before the OAuth registration RPC.
-    const tab = local ? window.open('about:blank', '_blank') : null;
+    const managed = view?.loginTransport === 'https';
+    const local = !managed && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+    // Reserve a tab only when the user will complete login in this browser.
+    const tab = managed || local ? window.open('about:blank', '_blank') : null;
     if (tab) tab.opener = null;
     void act(async () => {
       if (local) {
@@ -158,7 +157,15 @@ export function AccountPage({ production = false, preparationPanels, workspaces 
           throw error;
         }
       } else {
-        await rpc.call('startCabinetLogin');
+        try {
+          const result = await rpc.call('startCabinetLogin');
+          if (!result) tab?.close();
+          else if (!tab) window.location.assign(result.startUrl);
+          else if (!tab.closed) tab.location.replace(result.startUrl);
+        } catch (error) {
+          tab?.close();
+          throw error;
+        }
       }
       await refresh();
     });

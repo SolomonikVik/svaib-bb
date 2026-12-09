@@ -50,6 +50,7 @@ export function hasCompanyMembership(me: Me): boolean {
 
 export const accountViewSchema = z.object({
   state: z.enum(['signed-out', 'waiting', 'connected', 'error']),
+  loginTransport: z.enum(['loopback', 'https']).optional(),
   message: z.string(),
   me: visibleMeSchema.nullable(),
   profile: profileSchema.nullable(),

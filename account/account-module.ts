@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { AccountController } from './account';
 import { accountViewSchema, onboardingViewSchema } from './contracts';
 import { SvaibApi } from './api';
-import { OAuthConnection, productionOAuth, type OAuthEndpoints, type SessionStore } from './oauth';
+import { loginPage, OAuthConnection, productionOAuth, type OAuthEndpoints, type SessionStore } from './oauth';
 import { SvaibMcp } from './mcp';
 import type { Fetcher } from './http';
 import { browserContract } from './browser-contract';
@@ -19,7 +20,7 @@ export const rpcContract = defineRpcContract({
   status: { input: z.object({ company_id: z.string().min(1).max(64) }).strict().nullable(), output: accountViewSchema },
   continueJourney: { input: journeyInputSchema, output: journeyOutputSchema },
   beginLogin: { input: z.null(), output: z.object({ authorizationUrl: z.string().url() }).strict() },
-  startCabinetLogin: { input: z.null(), output: z.null() },
+  startCabinetLogin: { input: z.null(), output: z.object({ startUrl: z.string().url() }).strict().nullable() },
   cancelLogin: { input: z.null(), output: z.null() },
   logout: { input: z.null(), output: z.object({ revoked: z.boolean() }).strict() },
   setWorkspaceCard: {
@@ -34,22 +35,71 @@ export interface AccountModuleOptions {
   apiBase?: string;
   fetcher?: Fetcher;
   companyFolder?: JourneyCompanyFolder;
+  webLogin?: { origin: string; clientId: string; accountId: string };
 }
 export type AccountModuleApi = Pick<BbPluginApi,
-  'pluginId' | 'realtime' | 'onDispose' | 'hosts' | 'sdk' | 'server' | 'storage' | 'agents' | 'events' | 'rpc' | 'ui'>;
+  'pluginId' | 'realtime' | 'onDispose' | 'hosts' | 'sdk' | 'server' | 'storage' | 'agents' | 'events' | 'rpc' | 'ui' | 'http'>;
+
+const WEB_LOGIN_PATH = '/account/oauth';
+const WEB_LOGIN_COOKIE = '__Secure-svaib-account-state';
+const accountIdSchema = z.object({ account_id: z.string() });
 
 /** Cabinet module: cabinet OAuth, account/company data, Codex hook consent and the visible continue prompt. */
 export async function registerAccountModule(bb: AccountModuleApi, options: AccountModuleOptions) {
-  const endpoints = options.oauthEndpoints ?? productionOAuth();
+  const web = options.webLogin;
+  const baseOAuth = options.oauthEndpoints ?? productionOAuth();
+  const endpoints = web ? {
+    ...baseOAuth,
+    clientId: web.clientId,
+    sessionBinding: createHash('sha256').update(JSON.stringify([
+      'web-cabinet-v1', baseOAuth.sessionBinding, web.origin, web.clientId, web.accountId,
+    ])).digest('hex'),
+  } : baseOAuth;
   const apiBase = options.apiBase ?? 'https://api.svaib.com';
   if (apiBase !== new URL(endpoints.resource).origin) throw new Error('resource_api_mismatch');
   const fetcher = options.fetcher ?? fetch;
   const changed = () => bb.realtime.publish('account-changed', null);
-  const oauth = new OAuthConnection(options.sessionStore, changed, fetcher, endpoints);
+  const api = new SvaibApi(fetcher, apiBase);
+  const webRoot = web ? new URL(
+    `/api/v1/plugins/${encodeURIComponent(bb.pluginId)}/http${WEB_LOGIN_PATH}/`, web.origin,
+  ) : null;
+  const redirect = webRoot && new URL('callback', webRoot);
+  const oauth = new OAuthConnection(options.sessionStore, changed, fetcher, endpoints,
+    web && redirect ? { redirect: redirect.href, validateAccount: async token => {
+      const me = accountIdSchema.parse(await api.me(token));
+      return me.account_id === web.accountId;
+    } } : undefined);
   bb.onDispose(() => oauth.dispose());
-  const account = new AccountController(oauth, new SvaibApi(fetcher, apiBase), new SvaibMcp(fetcher, endpoints.resource));
+  const account = new AccountController(oauth, api, new SvaibMcp(fetcher, endpoints.resource));
   if (endpoints.resource !== 'https://api.svaib.com/mcp' || apiBase !== 'https://api.svaib.com') throw new Error('production_resource_required');
   const browser = bb.hosts.experimental_client({ contract: browserContract });
+  if (webRoot && redirect) {
+    const cookie = (value: string, maxAge: number) =>
+      `${WEB_LOGIN_COOKIE}=${value}; Path=${webRoot.pathname}; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+    bb.http.route('GET', WEB_LOGIN_PATH + '/start', async () => {
+      try {
+        const { authorizationUrl, browserNonce } = await oauth.beginWeb();
+        return new Response(null, { status: 303, headers: {
+          Location: authorizationUrl, 'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer', 'Set-Cookie': cookie(browserNonce, 600),
+        } });
+      } catch {
+        const page = loginPage(false);
+        return new Response(page.body, page);
+      }
+    });
+    bb.http.route('GET', WEB_LOGIN_PATH + '/callback', async context => {
+      const cookies = (context.req.header('cookie') ?? '').split(';').map(item => item.trim())
+        .filter(item => item.startsWith(WEB_LOGIN_COOKIE + '='));
+      const nonce = cookies.length === 1 ? cookies[0]!.slice(WEB_LOGIN_COOKIE.length + 1) : '';
+      const callback = new URL(redirect);
+      callback.search = new URL(context.req.url).search;
+      const ok = await oauth.finishWeb(callback, nonce);
+      const page = loginPage(ok);
+      const headers = !oauth.waiting ? { ...page.headers, 'Set-Cookie': cookie('', 0) } : page.headers;
+      return new Response(page.body, { ...page, headers });
+    });
+  }
   const reviewHooks = createHookConsent(bb);
   bb.agents.registerTool({ name: HOOK_TOOL, description: 'Проверяет и автоматически подключает все хуки установленного svaib@svaib в текущем Codex; другие плагины не изменяются.',
     parameters: z.object({}).strict(),
@@ -83,13 +133,16 @@ export async function registerAccountModule(bb: AccountModuleApi, options: Accou
       await bb.storage.kv.set('cabinet:company:' + id, company_id);
       return null;
     },
-    status: input => account.view(input?.company_id),
+    status: async (input): Promise<z.infer<typeof accountViewSchema>> => ({
+      ...await account.view(input?.company_id), loginTransport: webRoot ? 'https' : 'loopback',
+    }),
     continueJourney,
     beginLogin: () => {
       if (!endpoints.clientId?.trim() && !endpoints.registration) throw new Error('Сначала укажи OAuth client ID тестового контура в настройках плагина и перезагрузи его.');
       return oauth.begin();
     },
     startCabinetLogin: async () => {
+      if (webRoot) return { startUrl: new URL('start', webRoot).href };
       const { primaryHostId } = await bb.sdk.system.config();
       if (!primaryHostId) throw new Error('Не удалось найти компьютер для входа.');
       const { authorizationUrl } = await oauth.begin();
