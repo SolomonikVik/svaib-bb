@@ -188,7 +188,17 @@ def run_bb(tool, registry, target, expected, previous_bundles, build_attempts, n
         setting.write_text('{"schemaVersion":1,"workspaces":[]}')
 
         def check_setting():
-            assert cmd("plugin", "config", "svaib-workplace")["values"]["configPath"] == str(setting)
+            native = cmd("plugin", "config", "svaib-workplace")["values"]
+            if "configPath" in native:
+                assert native["configPath"] == str(setting)
+                return
+            # After migration the custom form no longer registers native settings.
+            request = root / "workplace-settings.json"
+            request.write_text("null")
+            reply = cmd("plugin", "rpc", "call", "svaib-workplace", "workplaceSettings",
+                        "--input-file", str(request))
+            view = reply.get("result", reply)
+            assert view["kind"] == "custom" and view["configPath"] == str(setting)
 
         output = root / "launch.log"
         try:
