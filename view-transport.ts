@@ -3,9 +3,9 @@ import { z } from 'zod/v4';
 import type { ViewTransport } from 'bb-plugin-svaib-view-pilot/renderer';
 import {
   confirmScaffoldSchema, idSchema, viewSchema, submitSchema, updateSchema,
-  eventPageSchema, mutationSchema, type View, type ViewEvent, type Mutation,
+  eventPageSchema, mutationSchema, taskSelectSchema, type TaskSelect, type View, type ViewEvent, type Mutation,
 } from 'bb-plugin-svaib-view-pilot/model';
-import { materializeMutation } from 'bb-plugin-svaib-view-pilot/mutation';
+import { materializeMutation, materializeTaskSelection } from 'bb-plugin-svaib-view-pilot/mutation';
 
 const contextSchema = z.object({
   account_id: z.string().min(1).max(256), company_id: z.string().min(1).max(64),
@@ -19,16 +19,21 @@ type Update = Parameters<NonNullable<ViewTransport['update']>>[0];
 type Confirm = Parameters<NonNullable<ViewTransport['confirmScaffold']>>[0];
 export type Snapshot = { view: View; cursor: number };
 export type Events = { view?: View; cursor: number; events: ViewEvent[]; historyStart: number; truncated: boolean };
-type Operation = 'view_get' | 'view_submit' | 'view_update' | 'view_scaffold_confirm' | 'view_events';
+type Operation = 'view_get' | 'view_result' | 'view_submit' | 'view_update' | 'view_scaffold_confirm' | 'view_events' | 'view_task_select';
 
 export class ViewTransportError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'ViewTransportError'; }
 }
+export function transientViewPollError(error: unknown) {
+  return !(error instanceof ViewTransportError) ||
+    ['timeout', 'aborted', 'poll_conflict', 'mcp_unavailable', 'service_unavailable', 'view_unavailable'].includes(error.code);
+}
 
 /** Backend/RPC boundary. This facade never exposes credentials or identity to the UI. */
 export interface ViewBackendPort {
-  get(signal?: AbortSignal): Promise<Snapshot>;
+  get(signal?: AbortSignal, cached?: Snapshot): Promise<Snapshot>;
   submit(input: Submit, signal?: AbortSignal): Promise<Mutation>;
+  selectTasks?(input: TaskSelect, signal?: AbortSignal): Promise<Mutation>;
   update(input: Update, signal?: AbortSignal): Promise<Mutation>;
   confirmScaffold(input: Confirm, signal?: AbortSignal): Promise<Mutation>;
   expandScaffold?(input: Parameters<NonNullable<ViewTransport['expandScaffold']>>[0], signal?: AbortSignal): Promise<{ view: View }>;
@@ -36,10 +41,50 @@ export interface ViewBackendPort {
 }
 
 export const viewSnapshotSchema = z.object({ view: viewSchema, cursor: z.number().int().positive() }).strict();
+const unchangedSnapshotSchema = z.object({ id: idSchema, cursor: z.number().int().positive(), canEdit: z.boolean() }).strict();
 export const viewEventsSchema = eventPageSchema;
 export const viewMutationSchema = mutationSchema;
 const eventInput = z.object({ after: z.number().int().nonnegative(),
   timeoutMs: z.number().int().min(0).max(45000) }).strict();
+
+type ReadOperation = 'view_get' | 'view_events' | 'view_result';
+export function createViewReads(options: {
+  id: string;
+  call(name: ReadOperation, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+}) {
+  const { id, call } = options;
+  function snapshot(value: unknown): Snapshot {
+    const parsed = viewSnapshotSchema.safeParse(value);
+    if (!parsed.success || parsed.data.view.id !== id || parsed.data.cursor !== parsed.data.view.revision)
+      throw new ViewTransportError('invalid_response');
+    return parsed.data;
+  }
+  const read = (name: ReadOperation, args: Record<string, unknown>, signal?: AbortSignal) =>
+    call(name, { ...args, includeTaskSelection: true }, signal);
+  async function events(input: { after: number; timeoutMs: number }, signal?: AbortSignal): Promise<Events> {
+    const checked = eventInput.safeParse(input);
+    if (!checked.success) throw new ViewTransportError('invalid_arguments');
+    const parsed = viewEventsSchema.safeParse(await read('view_events', checked.data, signal));
+    if (!parsed.success) throw new ViewTransportError('invalid_response');
+    if (parsed.data.view) snapshot({ view: parsed.data.view, cursor: parsed.data.cursor });
+    if ((parsed.data.events.length > 0) !== Boolean(parsed.data.view)) throw new ViewTransportError('invalid_response');
+    if (parsed.data.cursor < input.after || parsed.data.historyStart > parsed.data.cursor ||
+      parsed.data.events.some((event, i, all) => event.seq <= input.after || event.seq > parsed.data.cursor ||
+        event.revision !== event.seq || (i > 0 && all[i - 1].seq >= event.seq)))
+      throw new ViewTransportError('invalid_response');
+    return parsed.data as Events;
+  }
+  async function get(signal?: AbortSignal, cached?: Snapshot): Promise<Snapshot> {
+    if (!cached || cached.view.id !== id) return snapshot(await read('view_get', {}, signal));
+    const value = await read('view_get', { ifRevision: cached.cursor }, signal);
+    const unchanged = unchangedSnapshotSchema.safeParse(value);
+    if (!unchanged.success) return snapshot(value);
+    if (unchanged.data.id !== id || unchanged.data.cursor !== cached.cursor)
+      throw new ViewTransportError('invalid_response');
+    return { cursor: cached.cursor, view: { ...cached.view, canEdit: unchanged.data.canEdit } };
+  }
+  return { get, events, result: (signal?: AbortSignal) => read('view_result', {}, signal) };
+}
 
 /** Backend only. Binding/provider must come from native BB and verified svaib context.
  * callMcp must select the server-side grant for expectedContext, or refuse if it changed;
@@ -51,7 +96,7 @@ export function createViewBackend(options: {
   readTrustedContext(signal: AbortSignal): Promise<unknown>;
   callMcp(request: { name: Operation; arguments: Record<string, unknown> },
     options: { expectedContext: Readonly<ViewContext>; signal: AbortSignal }): Promise<unknown>;
-}): ViewBackendPort & { dispose(): void } {
+}): ViewBackendPort & { get(signal?: AbortSignal, cached?: Snapshot): Promise<Snapshot>; dispose(): void } {
   const binding = contextSchema.extend({ view_id: idSchema }).strict().parse(options.binding);
   const { view_id: id, ...identity } = binding;
   const expectedContext = Object.freeze(identity);
@@ -78,13 +123,7 @@ export function createViewBackend(options: {
     if (envelope.isError !== false && envelope.isError !== undefined) throw new ViewTransportError('invalid_response');
     return envelope.structuredContent;
   }
-  function snapshot(value: unknown): Snapshot {
-    const parsed = viewSnapshotSchema.safeParse(value);
-    if (!parsed.success || parsed.data.view.id !== id || parsed.data.cursor !== parsed.data.view.revision)
-      throw new ViewTransportError('invalid_response');
-    return parsed.data;
-  }
-  async function mutate(name: Operation, input: Submit | Update | Confirm, schema: { parse(value: unknown): Record<string, unknown> }, signal?: AbortSignal) {
+  async function mutate(name: Operation, input: Submit | Update | Confirm | TaskSelect, schema: { parse(value: unknown): Record<string, unknown> }, signal?: AbortSignal) {
     let parsed: Record<string, unknown>;
     try { parsed = schema.parse(input); } catch { throw new ViewTransportError('invalid_arguments'); }
     if (parsed.id !== id) throw new ViewTransportError('invalid_arguments');
@@ -95,24 +134,14 @@ export function createViewBackend(options: {
       throw new ViewTransportError('invalid_response');
     return result.data;
   }
+  const reads = createViewReads({ id, call });
   return {
-    get: async signal => snapshot(await call('view_get', {}, signal)),
+    get: reads.get,
     submit: (input, signal) => mutate('view_submit', input, submitSchema, signal),
+    selectTasks: (input, signal) => mutate('view_task_select', input, taskSelectSchema, signal),
     update: (input, signal) => mutate('view_update', input, updateSchema, signal),
     confirmScaffold: (input, signal) => mutate('view_scaffold_confirm', input, confirmScaffoldSchema, signal),
-    events: async (input, signal) => {
-      const checked = eventInput.safeParse(input);
-      if (!checked.success) throw new ViewTransportError('invalid_arguments');
-      const parsed = viewEventsSchema.safeParse(await call('view_events', checked.data, signal));
-      if (!parsed.success) throw new ViewTransportError('invalid_response');
-      if (parsed.data.view) snapshot({ view: parsed.data.view, cursor: parsed.data.cursor });
-      if ((parsed.data.events.length > 0) !== Boolean(parsed.data.view)) throw new ViewTransportError('invalid_response');
-      if (parsed.data.cursor < input.after || parsed.data.historyStart > parsed.data.cursor ||
-        parsed.data.events.some((event, i, all) => event.seq <= input.after || event.seq > parsed.data.cursor ||
-          event.revision !== event.seq || (i > 0 && all[i - 1].seq >= event.seq)))
-        throw new ViewTransportError('invalid_response');
-      return parsed.data as Events;
-    },
+    events: reads.events,
     dispose: () => lifetime.abort(),
   };
 }
@@ -131,6 +160,7 @@ function delay(ms: number, signal: AbortSignal) {
  */
 export function createViewTransport(options: {
   backend: ViewBackendPort;
+  initialView?: View;
   onError?(error: unknown): void;
 }): ViewTransport & { dispose(): void } {
   const lifetime = new AbortController();
@@ -138,7 +168,7 @@ export function createViewTransport(options: {
   let drain: (() => Promise<void>) | undefined;
   let closing = false;
   const backend = options.backend;
-  let latest: View | undefined;
+  let latest = options.initialView;
   let pendingRead: Promise<View> | undefined;
   function remember(view: View): View {
     if (!latest || view.revision >= latest.revision) latest = view;
@@ -172,6 +202,12 @@ export function createViewTransport(options: {
     },
     load: () => request(read),
     submit: input => mutate(input, signal => backend.submit(input, signal)),
+    ...(backend.selectTasks ? { selectTasks: (input: TaskSelect) => request(async signal => {
+      const base = latest;
+      const receipt = await backend.selectTasks!(input, signal);
+      const materialized = materializeTaskSelection(base, input, receipt);
+      return { view: materialized ? remember(materialized) : await read(signal) };
+    }) } : {}),
     update: input => mutate(input, signal => backend.update(input, signal)),
     confirmScaffold: input => mutate(input, signal => backend.confirmScaffold(input, signal)),
     ...(backend.expandScaffold ? {expandScaffold: (input: Parameters<NonNullable<ViewTransport['expandScaffold']>>[0]) => request(signal => backend.expandScaffold!(input, signal))} : {}),
@@ -192,11 +228,11 @@ export function createViewTransport(options: {
             cursor = page.cursor;
           } catch (error) {
             if (signal.aborted) return;
-            if (error instanceof ViewTransportError && error.code === 'cursor_expired') { cursor = undefined; latest = undefined; continue; }
+            if (error instanceof ViewTransportError && ['cursor_expired', 'invalid_cursor'].includes(error.code)) { cursor = undefined; latest = undefined; continue; }
+            if (transientViewPollError(error)) { await delay(1000, signal); continue; }
             latest = undefined;
             options.onError?.(error);
-            if (error instanceof ViewTransportError) { notify(undefined, error); return; }
-            cursor = undefined;
+            notify(undefined, error); return;
           }
           // Also prevents a busy loop if an upstream transport returns empty pages immediately.
           await delay(250, signal);

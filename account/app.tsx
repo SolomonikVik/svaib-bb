@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
 import { definePluginApp, useBbContext, useBbNavigate, useRpc, useRealtime } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from './account-module';
 import { accountIdentity, hasCompanyMembership, type AccountView, type OnboardingView } from './contracts';
@@ -16,12 +15,13 @@ import './app.css';
 import '../cabinet.css';
 import { UserSettings } from '../UserSettings';
 import { useUserPreferences } from '../UserPreferences';
+import { PluginSetupLink } from '../PersonalSetupPanels';
 import './onboarding-journey.css';
 
 const installHint = `Если скилла onboarding нет, источник — ${HARNESS_SOURCE} (Claude Code/Codex — svaib@svaib, Pi — Git-пакет).`;
 const progressCache = new Map<string, OnboardingView>();
 
-export function AccountPage({ production = false, preparationPanels, workspaces = [] }: { production?: boolean; preparationPanels?: ReactNode; workspaces?: { id: string; name: string }[] } = {}) {
+export function AccountPage({ production = false, workspaces = [] }: { production?: boolean; workspaces?: { id: string; name: string }[] } = {}) {
   const rpc = useRpc<typeof rpcContract>();
   const personal = useUserPreferences();
   const navigate = useBbNavigate();
@@ -206,7 +206,6 @@ export function AccountPage({ production = false, preparationPanels, workspaces 
   const displayName = view?.me?.display_name;
   const initials = (displayName || 's').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
   return <div className="svaib-account-viewport"><main className="svaib-account" aria-label="Мой svaib">
-    {preparationPanels && <div className="svaib-account-preparation">{preparationPanels}</div>}
     <section className="svaib-account-identity" aria-label="Аккаунт svaib">
       <div className="svaib-account-section-heading"><p className="svaib-account-eyebrow">{production ? 'Личный кабинет' : 'Тестовый контур · Staging'}</p>
         {refreshing && view && <span className="svaib-account-note" role="status">Обновляю данные…</span>}
@@ -232,7 +231,8 @@ export function AccountPage({ production = false, preparationPanels, workspaces 
       {error && <p role="alert" className="svaib-account-error">{error}</p>}
     </section>
     {view?.state === 'signed-out' ? <section className="svaib-journey"><h2>Начало работы</h2><p className="svaib-account-note">Войди в svaib, чтобы продолжить настройку и выбрать компанию.</p>
-      <button className="svaib-journey-action" disabled={busy} onClick={startLogin}>Войти в svaib</button></section> :
+      <button className="svaib-journey-action" disabled={busy} onClick={startLogin}>Войти в svaib</button>
+      {production && <PluginSetupLink />}</section> :
     view?.state === 'waiting' ? <section className="svaib-journey"><h2>Начало работы</h2><p role="status" className="svaib-account-note">После входа здесь появятся шаги для работы с агентом.</p></section> :
     !selectionLoaded || !progress ? <section className="svaib-journey"><h2>Начало работы</h2><p role="status" className="svaib-account-note">Проверяю этапы…</p></section> : progress.status === 'unavailable' ?
       <section className="svaib-journey"><h2>Начало работы</h2>
@@ -251,6 +251,7 @@ export function AccountPage({ production = false, preparationPanels, workspaces 
     <section className="svaib-account-settings" aria-labelledby="svaib-settings-title"><h2 id="svaib-settings-title">Настройки и интерфейс</h2>
       {view?.state === 'connected' && view.me?.account_id ? <UserSettings accountId={view.me.account_id} verified={verified && !busy} workspaces={workspaces} />
         : <p className="svaib-account-note">Личные настройки появятся после входа в svaib.</p>}
+      {production && view?.state === 'connected' && <PluginSetupLink />}
       <footer><button className="svaib-account-button" disabled={busy} onClick={() => void act(async () => { await Promise.all([refresh(), personal?.refresh()]); })}>Обновить</button>
         {view && view.state !== 'signed-out' && view.state !== 'waiting' && <button className="svaib-account-button" disabled={busy} onClick={() => void act(async () => {
           forget(); const result = await rpc.call('logout'); await refresh();
@@ -265,6 +266,6 @@ export default definePluginApp(app => {
   app.slots.navPanel({ id: 'account', title: 'Мой svaib · прототип', icon: 'UserRound', path: 'account', component: AccountRouter });
 });
 
-export function AccountRouter({ production = false, preparationPanels, workspaces }: PluginNavPanelProps & { production?: boolean; preparationPanels?: ReactNode; workspaces?: { id: string; name: string }[] }) {
-  return <AccountPage production={production} preparationPanels={preparationPanels} workspaces={workspaces} />;
+export function AccountRouter({ production = false, workspaces }: PluginNavPanelProps & { production?: boolean; workspaces?: { id: string; name: string }[] }) {
+  return <AccountPage production={production} workspaces={workspaces} />;
 }

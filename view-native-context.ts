@@ -8,10 +8,13 @@ import type { ViewContext } from './view-transport';
 import { validatePersistentFolder } from './account/folder-selection';
 
 export type VerifiedViewCompany = { account_id: string; company_id: string; subject_id: string; epoch: number };
+export type PinnedViewContext = { context: ViewContext; realRoot: string; epoch: number };
 export interface ViewAccountPort {
   epoch(): number;
   verifiedCompany(companyId: string, signal?: AbortSignal): Promise<VerifiedViewCompany>;
   callMcpForContext(request: { name: string; arguments: Record<string, unknown> },
+    expectedContext: VerifiedViewCompany, signal?: AbortSignal): Promise<unknown>;
+  callScopedView?(request: { name: string; arguments: Record<string, unknown> },
     expectedContext: VerifiedViewCompany, signal?: AbortSignal): Promise<unknown>;
 }
 
@@ -119,7 +122,7 @@ export function createViewPluginContext(options: ContextOptions) {
     if (!parsed.success || parsed.data.thread_id !== threadId) throw contextChanged();
     return parsed.data;
   }
-  async function native(threadId: string) {
+  async function native(threadId: string, existingPin = false) {
     const thread = structuredClone(await options.sdk.threads.get({ threadId }));
     if (thread.id !== threadId || thread.deletedAt || !thread.environmentId) throw new ViewContextError('thread_unavailable', 'Разговору нужна действующая рабочая среда BB.');
     const [rawEnvironment, system, project] = await Promise.all([
@@ -130,7 +133,8 @@ export function createViewPluginContext(options: ContextOptions) {
     if (environment.id !== thread.environmentId || environment.status !== 'ready')
       throw new ViewContextError('workspace_unavailable', 'Рабочая среда BB ещё не готова. Повтори после её запуска.');
     const chooseFolder = () => new ViewContextError('workspace_selection_required', 'Конструктору недоступна рабочая папка этого разговора. Подключение пространства можно продолжить без конструктора.');
-    if (environment.workspaceProvisionType !== 'unmanaged' || project.kind !== 'standard' || project.id !== thread.projectId ||
+    if (environment.workspaceProvisionType !== 'unmanaged' || environment.managed || environment.isWorktree ||
+        project.kind !== 'standard' || project.id !== thread.projectId ||
         environment.projectId !== thread.projectId || !environment.path) throw chooseFolder();
     if (!system.primaryHostId || environment.hostId !== system.primaryHostId)
       throw new ViewContextError('remote_host_unsupported', 'Этот View-кандидат работает на основном локальном компьютере BB. Удалённое рабочее место пока не подключено.');
@@ -138,7 +142,7 @@ export function createViewPluginContext(options: ContextOptions) {
     try {
       selectedRoot = await (options.validatePersistentRootForTesting
         ? options.validatePersistentRootForTesting(environment.path, environment.hostId, environment)
-        : validatePersistentFolder(options.sdk, environment.hostId, environment, environment.path));
+        : existingPin ? realpath(environment.path) : validatePersistentFolder(options.sdk, environment.hostId, environment, environment.path));
     } catch (error) {
       throw new ViewContextError('workspace_selection_required', error instanceof Error ? error.message : 'Выбранная папка недоступна конструктору.');
     }
@@ -242,9 +246,28 @@ export function createViewPluginContext(options: ContextOptions) {
       subject_id: candidate.subject_id, thread_id: candidate.thread_id, environment_id: candidate.environment_id,
       host_id: candidate.host_id } satisfies ViewContext, realRoot: candidate.real_root, epoch: verified.epoch };
   }
-  return { async resolve(threadId: string, signal = new AbortController().signal, companyId?: string) {
+  async function resolve(threadId: string, signal = new AbortController().signal, companyId?: string) {
     const pending = (queues.get(threadId) ?? Promise.resolve()).catch(() => {}).then(() => resolveUnlocked(threadId, signal, companyId));
     queues.set(threadId, pending);
     try { return await pending; } finally { if (queues.get(threadId) === pending) queues.delete(threadId); }
-  } };
+  }
+  // Local fence for an exact View operation independently authorized by Gateway.
+  // This neither authenticates nor mints a pin.
+  async function checkPinned(expected: PinnedViewContext, signal: AbortSignal) {
+    const context = expected.context;
+    signal.throwIfAborted();
+    if (expected.epoch !== options.account.epoch()) throw contextChanged();
+    const [pin, live] = await Promise.all([stored(context.thread_id), native(context.thread_id, true)]);
+    signal.throwIfAborted();
+    if (expected.epoch !== options.account.epoch() || !pin || pin.state !== 'pinned' ||
+      pin.thread_id !== context.thread_id || pin.account_id !== context.account_id ||
+      pin.subject_id !== context.subject_id || pin.company_id !== context.company_id ||
+      pin.environment_id !== context.environment_id || pin.host_id !== context.host_id || pin.real_root !== expected.realRoot ||
+      live.environment.id !== pin.environment_id || live.environment.hostId !== pin.host_id || live.binding.realRoot !== pin.real_root ||
+      (live.binding.companyId !== null && live.binding.companyId !== pin.company_id) ||
+      live.thread.sourceThreadId !== pin.source_thread_id || live.thread.parentThreadId !== pin.parent_thread_id)
+      throw contextChanged();
+    return context;
+  }
+  return { resolve, checkPinned };
 }

@@ -17,8 +17,8 @@
 .svaib-account .svaib-account-error { margin-top: 16px; border-left: 2px solid var(--destructive, var(--svaib-ink)); padding: 4px 0 4px 14px; font-size: 13px; }
 .svaib-account-login { margin-top: 20px; }
 .svaib-account-login button { margin-top: 12px; }
-.svaib-account-preparation { display: grid; gap: 16px; margin-bottom: 32px; }
-.svaib-account-preparation:empty { display: none; }
+.svaib-account-setup-link { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 20px; }
+.svaib-account .svaib-account-setup-link > p { margin: 0; flex: 1 1 230px; }
 .svaib-account-toggle { display: flex; gap: 12px; align-items: flex-start; font-size: 14px; }
 .svaib-account-toggle input, .svaib-company-toggle input { width: 18px; height: 18px; flex: 0 0 18px; margin: 2px 0 0; accent-color: var(--svaib-action); }
 .svaib-account-setting { margin-top: 20px; }

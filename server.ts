@@ -19,6 +19,7 @@ import { registerAccountModule } from './account/account-module';
 import { supportsConnection } from './account/connection-providers';
 import { registerViewModule } from './view-module';
 import { spaceConstructorLaunchSchema } from './space-constructor-launch';
+import { viewTaskLaunchSchema } from './view-task-launch';
 import { registerMetricsViewModule } from './metrics-view-module';
 import { createViewPluginContext, type PersistentRootValidator } from './view-native-context';
 import { companyWorkspaceRpc, createCompanyWorkspaces, isCompanyWorkspace, matchesCompanyProfileScope, type CompanyProfileScope } from './company-workspaces';
@@ -27,7 +28,9 @@ import { hasPiTrustConfiguredOverrides } from './pi-workspace-trust-contract';
 import { userPreferencesRpc } from './user-preferences-contract';
 import { createUserPreferences } from './user-preferences';
 import { openRouterImageTools, openRouterMediaSettings, registerOpenRouterMedia } from './openrouter-media';
-import { pluginAutoUpdateSettings, registerPluginAutoUpdate } from './plugin-auto-update';
+import { pluginAutoUpdateSettings, registerPluginAutoUpdate, supportsPluginAutoUpdate } from './plugin-auto-update';
+import { openWorkplaceSettings, registerWorkplaceSettingsRpc } from './workplace-settings-store';
+import { storedWorkplaceSettings, workplaceSettingsDefaults } from './workplace-settings-contract';
 
 const webCabinetConfig = z.object({
   origin: z.string().url().refine(value => {
@@ -171,20 +174,34 @@ export async function initializePluginForTesting(bb: BbPluginApi, validatePersis
 async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTesting?: PersistentRootValidator) {
   await migrateSimplifiedWorkplace(bb).catch(() => bb.log.warn('Не завершена очистка прежнего служебного состояния подключения. Повтор при следующем запуске.'));
   const shortListSupported = await projectThreadListSupported(bb);
-  const settings = bb.settings.define({
-    ...(shortListSupported ? {
-      projectThreadListEnabled: { type: 'boolean', label: 'Включить короткий список тредов svaib', default: false },
-      projectThreadLimit: { type: 'number', label: 'Короткий список: тредов на проект',
-        default: DEFAULT_PROJECT_THREAD_LIMIT, experimental_schema: z.number().int().positive() },
-    } as const : {}),
-    autoUpdateHarness: { type: 'boolean', label: 'Автоматически обновлять Harness из BB', default: true },
-    ...pluginAutoUpdateSettings,
-    autoTrustCodexHooks: { type: 'boolean', label: 'Автоматически принимать хуки svaib в Codex', default: true },
-    autoTrustPiWorkspaces: { type: 'boolean', label: 'Сохранять доверие Pi к подключённым папкам компании, включая их расширения', default: false },
-    configPath: { type: 'string', label: 'Локальное описание пространств (абсолютный путь на BB-сервере)', default: '' },
-    productionOAuthSession: { type: 'string', label: 'Подключение svaib (служебное, не редактировать)', secret: true },
-    ...openRouterMediaSettings,
+  const opened = await openWorkplaceSettings(bb, () => {
+    const native = bb.settings.define({
+      ...(shortListSupported ? {
+        projectThreadListEnabled: { type: 'boolean', label: 'Короткий список тредов', default: false },
+        projectThreadLimit: { type: 'number', label: 'Тредов на проект в коротком списке',
+          default: DEFAULT_PROJECT_THREAD_LIMIT, experimental_schema: z.number().int().positive() },
+      } as const : {}),
+      ...openRouterMediaSettings,
+      autoUpdateHarness: { type: 'boolean', label: 'Обновлять пакет svaib для агентов', default: true },
+      ...pluginAutoUpdateSettings,
+      autoTrustCodexHooks: { type: 'boolean', label: 'Автоматически принимать хуки svaib в Codex', default: true },
+      autoTrustPiWorkspaces: { type: 'boolean', label: 'Сохранять доверие Pi к папкам компаний и их расширениям', default: false },
+      configPath: { type: 'string', label: 'Локальное описание пространств (абсолютный путь на компьютере BB)', default: '' },
+      productionOAuthSession: { type: 'string', label: 'Подключение svaib (служебное, не редактировать)', secret: true },
+    });
+    const normalize = (values: Record<string, unknown>) => storedWorkplaceSettings.parse({
+      ...workplaceSettingsDefaults, ...values,
+      projectThreadListEnabled: values.projectThreadListEnabled ?? workplaceSettingsDefaults.projectThreadListEnabled,
+      projectThreadLimit: values.projectThreadLimit ?? workplaceSettingsDefaults.projectThreadLimit,
+    });
+    return {
+      get: async () => normalize(await native.get()),
+      experimental_set: async patch => normalize(await native.experimental_set(patch)),
+      onChange: listener => native.onChange((next, prev) => listener(normalize(next), normalize(prev))),
+    };
   });
+  const settings = opened.handle;
+  registerWorkplaceSettingsRpc(bb, opened, { shortListSupported, pluginAutoUpdateSupported: () => supportsPluginAutoUpdate(bb) });
   const switchProjectThreadList = shortListSupported ? projectThreadListSwitcher(bb) : null;
   if (switchProjectThreadList) settings.onChange((next, prev) => {
     if (next.projectThreadListEnabled !== prev.projectThreadListEnabled) void switchProjectThreadList(next.projectThreadListEnabled === true);
@@ -195,6 +212,9 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   const media = registerOpenRouterMedia(bb, () => settings.get());
   settings.onChange((next, prev) => {
     imageTools = openRouterImageTools(next);
+    if (Boolean(next.openRouterApiKey?.trim()) !== Boolean(prev.openRouterApiKey?.trim())) {
+      void bb.realtime.publish('openrouter-media-key-changed', null);
+    }
     if (next.openRouterTranscription !== prev.openRouterTranscription ||
         (next.openRouterTranscription && next.openRouterApiKey !== prev.openRouterApiKey)) void media.syncVoice();
   });
@@ -250,7 +270,8 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     clientId: process.env.SVAIB_BB_CABINET_CLIENT_ID,
     accountId: process.env.SVAIB_BB_CABINET_ACCOUNT_ID,
   });
-  const account = await registerAccountModule(bb, { companyFolder: async (accountId, companyId, environmentId) => {
+  let clearViewResumeCache: (() => void) | undefined;
+  const account = await registerAccountModule(bb, { onAccountChanged: () => clearViewResumeCache?.(), companyFolder: async (accountId, companyId, environmentId) => {
     await reconcilePiTrust();
     return companies.journeyFolder(accountId, companyId, environmentId);
   },
@@ -300,7 +321,9 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     return page;
   };
   const metricsView = registerMetricsViewModule(bb, { account, validatePersistentRootForTesting, resolveWorkspace });
-  const view = registerViewModule(bb, { account, validatePersistentRootForTesting, resolveWorkspace });
+  const view = registerViewModule(bb, { account, validatePersistentRootForTesting, resolveWorkspace,
+    recheckWorkspace: companies.recheckViewWorkspace, resolveTasksWorkspace: companies.resolveTasksWorkspace });
+  clearViewResumeCache = view.clearResumeCache;
   workContext = createViewPluginContext({ sdk: bb.sdk, kv: bb.storage.kv, account, validatePersistentRootForTesting });
   const contextTool = 'svaib_workspace_context';
   bb.agents.registerTool({ name: contextTool,
@@ -326,6 +349,16 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
   const workplaceConfiguration = (context: PluginAgentConfigurationContext): PluginAgentConfiguration => {
     const empty = { tools: [], skills: [] };
     if (context.origin.pluginId !== bb.pluginId || context.origin.kind !== null) return empty;
+    const taskLaunch = viewTaskLaunchSchema.safeParse(context.pluginMetadata);
+    if (taskLaunch.success) return {
+      ...empty,
+      instructions: supportsConnection(context.provider.id)
+        ? 'Если к сообщению приложен выбор задач View, прочитай его через svaib_view_task_command с кодом из этого сообщения. '
+          + 'Используй только задачи, сверенные этим инструментом. При недоступном выборе уточни задачи, не подставляй текущие галочки. '
+          + 'Выполни поручение пользователя, включая явно запрошенные правки, в пределах прав разговора и правил рабочей папки. '
+          + 'Сам запуск из View не ограничивает разговор чтением. Если правка выполнена, обнови личный список и сообщи о пропущенных задачах.'
+        : 'У выбранного агента инструмент выбора задач View недоступен. Не угадывай задачи. Попроси выбрать агента с поддержкой инструментов svaib.',
+    };
     const constructorLaunch = spaceConstructorLaunchSchema.safeParse(context.pluginMetadata);
     if (constructorLaunch.success) return {
       ...empty,
@@ -389,10 +422,12 @@ async function initializePlugin(bb: BbPluginApi, validatePersistentRootForTestin
     companyTargets: ({ companyId }) => companies.targets(companyId),
     bindCompanyWorkspace: async ({ companyId, environmentId }) => {
       const result = await companies.bind(companyId, environmentId); claimedLegacy = new Set(await companies.claimedLegacyIds());
+      view.forgetWorkspace(companyId);
       bb.realtime.publish('workplaces-changed', null); return result;
     },
     showCompanyTab: async ({ companyId, visible }) => {
       const result = await companies.show(companyId, visible); claimedLegacy = new Set(await companies.claimedLegacyIds());
+      view.forgetWorkspace(companyId);
       bb.realtime.publish('workplaces-changed', null); return result;
     },
     overview: async () => {

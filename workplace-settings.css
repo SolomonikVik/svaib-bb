@@ -1,0 +1,56 @@
+.svb-workplace-settings {
+  --svb-settings-border: var(--border, var(--svb-line));
+  display: grid; gap: 22px; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0;
+  font: inherit; color: var(--svb-ink);
+}
+.svb-settings-group, .svb-settings-extra { display: grid; gap: 8px; min-width: 0; }
+.svb .svb-settings-group > h3 { font: inherit; font-size: 14px; font-weight: 600; }
+.svb-settings-box, .svb-settings-extra {
+  border: 1px solid var(--svb-settings-border); border-radius: 8px; background: var(--svb-card);
+}
+.svb-settings-box { container: svb-settings-box / inline-size; min-width: 0; }
+.svb-settings-box > * + * { border-top: 1px solid var(--svb-settings-border); }
+.svb-settings-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 16px;
+  min-width: 0; margin: 0; padding: 12px 16px; font-size: 13px; line-height: 1.45;
+}
+.svb-settings-copy { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.svb-settings-copy small, .svb-settings-extra summary small, .svb-settings-status, .svb-settings-upgrade-note {
+  color: var(--svb-muted); font-size: 12px;
+}
+.svb-settings-switch {
+  box-sizing: border-box; appearance: none; display: inline-grid; align-items: center; width: 30px; height: 18px;
+  padding: 2px; margin: 0; border: 1px solid var(--input, var(--svb-line)); border-radius: 20px;
+  background: color-mix(in srgb, var(--svb-ink) 16%, var(--svb-card)); cursor: pointer;
+}
+.svb-settings-switch::before {
+  content: ''; width: 12px; height: 12px; border-radius: 50%; background: var(--svb-ink);
+}
+.svb-settings-switch:checked { background: var(--primary, #00766c); border-color: transparent; }
+.svb-settings-switch:checked::before { justify-self: end; background: var(--primary-foreground, #fff); }
+.svb-settings-switch:disabled { cursor: not-allowed; opacity: .65; }
+.svb-settings-control { display: flex; flex-wrap: wrap; justify-content: end; align-items: center; gap: 6px; min-width: 0; }
+.svb-settings-value { grid-template-columns: minmax(0, 1fr) minmax(0, min(21rem, 48%)); }
+.svb-settings-control input { flex: 1 1 8rem; width: 100%; min-width: 0; }
+.svb-settings-control input, .svb-settings-control button {
+  min-height: 34px; padding: 5px 9px; border: 1px solid var(--input, var(--svb-line)); border-radius: 6px;
+  background: var(--svb-bg); color: var(--svb-ink); font: inherit;
+}
+.svb-settings-control button:hover:not(:disabled) { background: var(--accent, var(--svb-soft)); }
+.svb-settings-inline-action { padding: 9px 16px; background: none; border: 0; color: inherit; text-decoration: underline; }
+.svb-workplace-settings :is(input, summary):focus-visible { outline: 2px solid var(--ring, var(--svb-teal)); outline-offset: 2px; }
+.svb-settings-extra summary { padding: 12px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.svb-settings-extra summary small { display: block; margin-top: 2px; font-weight: 400; }
+.svb-settings-extra > .svb-settings-group { margin: 0 16px 16px; }
+.svb-settings-status:empty { display: none; }
+.svb-settings-error { color: var(--destructive, #b54d3e); font-size: 13px; }
+.svb-settings-box > .svb-image-settings { padding: 12px 16px; }
+@container svb-settings-box (max-width: 32rem) {
+  .svb-settings-value { grid-template-columns: minmax(0, 1fr); }
+}
+@container svb-settings-box (max-width: 24rem) {
+  .svb-settings-row:has(.svb-settings-control) { grid-template-columns: minmax(0, 1fr); }
+  .svb-settings-control { justify-content: start; }
+  .svb-settings-box .svb-image-settings .svb-plugin-settings-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .svb-settings-box .svb-image-settings .svb-plugin-settings-row > :first-child { min-height: 0; }
+}

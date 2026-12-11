@@ -48,7 +48,7 @@ function Part({ title, children, expanded = false }: { title: string; children: 
   </details>;
 }
 
-export function AgentSetup() {
+export function AgentSetup({ settings = false }: { settings?: boolean }) {
   const rpc = useRpc<typeof runtimeSettingsContract>();
   const [state, setState] = useState<'open' | 'closed' | null>(null);
   const [reset, setReset] = useState<'idle' | 'confirm' | 'running'>('idle');
@@ -67,8 +67,14 @@ export function AgentSetup() {
     catch { setResetResults([{ state: 'skipped', message: 'BB не подтвердил сброс. Проверь настройки и повтори при необходимости.' }]); }
     finally { setRevision(value => value + 1); setReset('idle'); }
   }
+  const entryButton = <button ref={entry} className={settings ? 'svb-plugin-settings-action' : 'svb-primary-button'} type="button" onClick={() => setState('open')}>Настроить агента</button>;
   return <>
-    {state !== 'open' && <button ref={entry} className="svb-primary-button" type="button" onClick={() => setState('open')}>Настроить агента</button>}
+    {state !== 'open' && (settings ? <div className="svb svb-plugin-settings-card">
+      <div className="svb-plugin-settings-row">
+        <p>Начни с подготовки компьютера. Затем подключи модель и установи пакет svaib.</p>
+        {entryButton}
+      </div>
+    </div> : entryButton)}
     {state && <section hidden={state === 'closed'} aria-label="Техническая настройка агента" className="svb svaib-setup-panel svb-kimi">
       <h2 ref={heading} tabIndex={-1}>Настроить агента</h2>
       <p>Сначала проверь компьютер, затем подключи модель и установи пакет svaib.</p>

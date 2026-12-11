@@ -11,7 +11,7 @@ export const openSchema = z.object({
   preset: z.literal('space-setup').optional(),
   create: z.object({ requestId: requestIdSchema, companyName: z.string().trim().min(1).max(100) }).strict().optional(),
 }).strict();
-export const resultSchema = z.object({ id: idSchema }).strict();
+export const resultSchema = z.object({ id: idSchema, includeTaskSelection: z.literal(true).optional() }).strict();
 
 // This factory has no company examples, local paths, credentials or filesystem effects.
 export function spaceSetupDocument(companyName: string): ViewDocument {

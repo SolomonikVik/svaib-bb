@@ -432,8 +432,8 @@ export async function collectCurrentTasks(options: CollectOptions) {
     if (!records.length) continue;
     if (!currentTaskSourceSchema.safeParse({ path, line: 1 }).success || groups.length > 20) { omittedRecords += records.length; continue; }
     const link = await linker?.(path, bytes);
-    const rawLines = options.includeLocalReferences ? md.split(/\r?\n/u) : undefined;
-    const fileHash = rawLines ? createHash('sha256').update(bytes).digest('hex') : undefined;
+    const rawLines = md.split(/\r?\n/u);
+    const fileHash = options.includeLocalReferences ? createHash('sha256').update(bytes).digest('hex') : undefined;
     if (options.githubBlobBase && !link) unlinked++;
     for (const record of records) {
       if (record.ownerUnknown) unknown++;
@@ -443,8 +443,10 @@ export async function collectCurrentTasks(options: CollectOptions) {
       if (items.length >= 2000 || record.title.length > 1600 || ownerIds.length > 20) { omittedRecords++; continue; }
       const url = link?.(record.line);
       const taskId = id('task', [path, record.line]);
-      if (rawLines && fileHash) localReferences.set(taskId, { raw: rawLines[record.line - 1], fileHash });
+      const raw = rawLines[record.line - 1];
+      if (fileHash) localReferences.set(taskId, { raw, fileHash });
       items.push({ id: taskId, title: record.title, groups, ownerIds,
+        sourceFingerprint: createHash('sha256').update(raw).digest('hex'),
         deadline: record.deadline, ...(record.status ? { status: record.status } : {}),
         ...(record.ownerUnknown ? { ownerUnknown: true } : {}), source: { path, line: record.line, ...(url && url.length <= 2000 ? { url } : {}) } });
     }

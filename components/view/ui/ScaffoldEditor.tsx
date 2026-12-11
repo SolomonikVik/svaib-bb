@@ -23,6 +23,7 @@ export function viewErrorMessage(cause: unknown) {
   return error?.message || 'Не удалось обратиться к View. Попробуй ещё раз.';
 }
 type SavedDraft = { draft: TreeConfig; base: string; revision: number; ui?: UiState };
+export type PersistedScaffoldDraft = { config: TreeConfig; revision: number };
 const drafts = new Map<string, SavedDraft>();
 const draftOwners = new Map<string, symbol>();
 export function clearScaffoldDrafts(cacheKey?: string) {
@@ -35,7 +36,8 @@ function saveDraft(key: string | undefined, owner: symbol, value: SavedDraft) {
   drafts.delete(key); drafts.set(key, value);
   while (drafts.size > 20) { const oldest = drafts.keys().next().value!; drafts.delete(oldest); draftOwners.delete(oldest); }
 }
-type Props = { block: Extract<Block, { type: 'scaffold' }>; view: View; transport: ViewTransport; receive(view: View): void; cacheKey?: string };
+type Props = { block: Extract<Block, { type: 'scaffold' }>; view: View; transport: ViewTransport; receive(view: View): void; cacheKey?: string;
+  persistedDraft?: { initial?: PersistedScaffoldDraft; save(value: PersistedScaffoldDraft | null): void } };
 export function ScaffoldEditor(props: Props) {
   const iframe = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(650);
@@ -43,7 +45,11 @@ export function ScaffoldEditor(props: Props) {
   const latest = useRef(props); latest.current = props;
   const server = useRef(props.view);
   if (props.view.revision > server.current.revision) server.current = props.view;
-  const saved = props.view.canEdit === true && props.cacheKey ? drafts.get(props.cacheKey) : undefined;
+  const persisted = props.view.canEdit === true ? props.persistedDraft?.initial : undefined;
+  const cached = props.view.canEdit === true && props.cacheKey ? drafts.get(props.cacheKey) : undefined;
+  const saved = persisted ? {
+    draft: persisted.config, base: JSON.stringify(props.block.config), revision: persisted.revision, ui: cached?.ui,
+  } : cached;
   const owner = useRef(Symbol('view-draft'));
   const draft = useRef<TreeConfig>(saved?.draft ?? props.block.config);
   const base = useRef(saved?.base ?? JSON.stringify(props.block.config));
@@ -54,9 +60,23 @@ export function ScaffoldEditor(props: Props) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ready = useRef(false);
   function post(message: unknown) { iframe.current?.contentWindow?.postMessage(message, '*'); }
-  function remember() { if (latest.current.view.canEdit === true) saveDraft(props.cacheKey, owner.current, { draft: draft.current, base: base.current, revision: revision.current, ui: ui.current }); }
-  function initializeFrame(config: TreeConfig) { post({ type: 'view-init', config, ui: ui.current, readOnly: latest.current.view.canEdit !== true, expandable: Boolean(latest.current.transport.expandScaffold) }); }
-  useEffect(() => { if (props.cacheKey) { draftOwners.set(props.cacheKey, owner.current); remember(); } }, [props.cacheKey]);
+  const lastPersisted = useRef(JSON.stringify(persisted ? { config: persisted.config, revision: persisted.revision } : null));
+  function remember() {
+    if (latest.current.view.canEdit !== true) return;
+    saveDraft(props.cacheKey, owner.current, { draft: draft.current, base: base.current, revision: revision.current, ui: ui.current });
+    const value = JSON.stringify(draft.current) === base.current ? null : { config: draft.current, revision: revision.current };
+    const signature = JSON.stringify(value);
+    if (signature !== lastPersisted.current && draftOwners.get(props.cacheKey ?? '') === owner.current) {
+      lastPersisted.current = signature; latest.current.persistedDraft?.save(value);
+    }
+  }
+  function staleDraft() { return JSON.stringify(draft.current) !== base.current && revision.current !== server.current.revision; }
+  function initializeFrame(config: TreeConfig) {
+    const stale = staleDraft();
+    post({ type: 'view-init', config: stale ? latest.current.block.config : config, ui: ui.current,
+      readOnly: stale || latest.current.view.canEdit !== true, expandable: !stale && Boolean(latest.current.transport.expandScaffold) });
+  }
+  useEffect(() => { if (props.cacheKey) draftOwners.set(props.cacheKey, owner.current); }, [props.cacheKey]);
   useEffect(() => {
     const incoming = props.block.config;
     const clean = JSON.stringify(draft.current) === base.current;
@@ -66,8 +86,8 @@ export function ScaffoldEditor(props: Props) {
       remember();
       if (ready.current && (changed || props.view.canEdit !== true)) initializeFrame(incoming);
       setConflict(false);
-    } else if (!saving.current && props.view.revision !== revision.current) setConflict(true);
-    if (ready.current) post({ type: 'view-access', readOnly: props.view.canEdit !== true });
+    } else if (!saving.current && staleDraft()) { setConflict(true); if (ready.current) initializeFrame(incoming); }
+    if (ready.current) post({ type: 'view-access', readOnly: staleDraft() || props.view.canEdit !== true });
   }, [props.block.config, props.view.revision, props.view.canEdit]);
   useEffect(() => {
     let alive = true;
@@ -159,13 +179,13 @@ export function ScaffoldEditor(props: Props) {
       const data = event.data as ScaffoldFrameMessage;
       if (data?.type === 'view-resize' && typeof data.height === 'number' && Number.isFinite(data.height) && data.height > 0 && data.height <= 1_000_000) setHeight(Math.ceil(data.height));
       if (data?.type === 'view-ready') { ready.current = true; initializeFrame(draft.current); }
-      if (data?.type === 'view-change' && latest.current.view.canEdit === true) {
+      if (data?.type === 'view-change' && latest.current.view.canEdit === true && !staleDraft()) {
         const parsed = treeConfigSchema.safeParse(data.config);
         if (parsed.success) { draft.current = parsed.data; remember(); scheduleSave(); }
       }
       if (data?.type === 'view-ui') { const parsed = uiSchema.safeParse(data.ui); if (parsed.success) { ui.current = parsed.data; remember(); } }
-      if (data?.type === 'view-handoff') void handoff(data.config);
-      if (data?.type === 'view-expand') void expand(data.nodeId);
+      if (data?.type === 'view-handoff' && !staleDraft()) void handoff(data.config);
+      if (data?.type === 'view-expand' && !staleDraft()) void expand(data.nodeId);
     }
     window.addEventListener('message', listener);
     if (JSON.stringify(draft.current) !== base.current && latest.current.view.revision === revision.current) scheduleSave();
@@ -182,5 +202,7 @@ export function ScaffoldEditor(props: Props) {
     draft.current = incoming; base.current = JSON.stringify(incoming); revision.current = current.view.revision;
     remember(); setConflict(false); initializeFrame(incoming);
   }
-  return <>{conflict && props.view.canEdit === true && <div role="alert"><p>Структура изменилась в другом месте. Твой черновик сохранён. Обсуди с агентом актуальные изменения перед передачей.</p><button type="button" onClick={acceptServerVersion}>Открыть актуальную версию и отбросить черновик</button></div>}<iframe ref={iframe} className="view-constructor-frame" style={{ height }} title="Конструктор каркаса" sandbox="allow-scripts" onLoad={() => { if (!ready.current) { ready.current = true; initializeFrame(draft.current); } }} srcDoc={html} /></>;
+  return <>{conflict && props.view.canEdit === true && <div role="alert"><p>Структура изменилась в другом месте. В редакторе показана текущая версия, черновик сохранён отдельно.</p>
+    <details><summary>Посмотреть черновик</summary><pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(draft.current, null, 2)}</pre></details>
+    <button type="button" onClick={acceptServerVersion}>Открыть актуальную версию и отбросить черновик</button></div>}<iframe ref={iframe} className="view-constructor-frame" style={{ height }} title="Конструктор каркаса" sandbox="allow-scripts" onLoad={() => { if (!ready.current) { ready.current = true; initializeFrame(draft.current); } }} srcDoc={html} /></>;
 }

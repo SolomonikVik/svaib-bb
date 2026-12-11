@@ -22,6 +22,7 @@ export const currentTasksSchema = z.object({
   meId: key.optional(), initialOwnerId: key.optional(), grouped: z.boolean(), deduplicate: z.boolean(),
   items: z.array(z.object({
     id: key, title: z.string().min(1).max(1600), ownerIds: z.array(key).max(20), ownerUnknown: z.literal(true).optional(),
+    sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     deadline: taskDeadlineSchema.optional(), status: z.enum(taskStatuses).optional(),
     groups: z.array(z.object({ id: key, label }).strict()).min(1).max(20), duplicateKey: key.optional(),
     source: currentTaskSourceSchema,
@@ -37,6 +38,18 @@ export type TaskStatus = typeof taskStatuses[number];
 export type TaskDeadlineMode = 'any' | 'dated' | 'none' | 'unresolved' | 'overdue' | 'today' | 'next-week' | 'range';
 export type TaskFilters = { branchId?: string; status?: TaskStatus; deadline?: TaskDeadlineMode; from?: string; to?: string; today?: string; weekEnd?: string };
 export type TaskSort = 'source' | 'deadline-asc' | 'deadline-desc' | 'title' | 'branch' | 'owner';
+export const taskViewPlaceSchema = z.object({
+  owner: key.nullable(), grouped: z.boolean(), deduplicate: z.boolean(),
+  branch: key.or(z.literal('')), status: z.enum(taskStatuses).or(z.literal('')),
+  deadline: z.enum(['any', 'dated', 'none', 'unresolved', 'overdue', 'today', 'next-week', 'range']),
+  from: z.iso.date().or(z.literal('')), to: z.iso.date().or(z.literal('')),
+  sort: z.enum(['source', 'deadline-asc', 'deadline-desc', 'title', 'branch', 'owner']),
+  open: z.array(key).max(5000), coverage: z.boolean(),
+  scroll: z.object({ top: z.number().min(0).max(10_000_000), id: key.optional(),
+    snapshotRevision: z.number().int().positive().optional(),
+    offset: z.number().min(-10_000_000).max(10_000_000).optional() }).strict(),
+}).strict();
+export type TaskViewPlace = z.infer<typeof taskViewPlaceSchema>;
 export type TaskGroup = { id: string; label: string; items: CurrentTask[]; children: TaskGroup[]; count: number };
 
 export function stableTaskUrl(source: TaskSource) {

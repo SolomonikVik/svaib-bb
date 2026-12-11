@@ -33,8 +33,11 @@ const piTrustReceipt = z.union([
   piTrustStateSchema.transform(status => ({ status, stopAutoGrant: stopAutoGrant(status) })),
 ]);
 const preferencesSchema = z.record(companySelector, bindingSchema);
+type ViewProfile = { member: VerifiedViewCompany; displayName?: string; profilePath?: string };
 type AccountPort = { account: { view(): Promise<AccountView> }; epoch(): number;
-  verifiedCompany(companyId: string, signal?: AbortSignal): Promise<VerifiedViewCompany> };
+  verifiedCompany(companyId: string, signal?: AbortSignal): Promise<VerifiedViewCompany>;
+  verifiedCompanyProfile?(companyId: string, signal?: AbortSignal): Promise<ViewProfile>;
+  recentTaskViewProfile?(companyId: string, accountId: string, signal?: AbortSignal): Promise<ViewProfile | undefined> };
 export const companyWorkspaceId = (company: string) => 'company-' + createHash('sha256').update(company).digest('hex').slice(0, 24);
 export const isCompanyWorkspace = (id: string) => /^company-[a-f0-9]{24}$/.test(id);
 const scopeSchema = z.object({ root: z.string(), hostId: z.string() }).strict();
@@ -92,25 +95,66 @@ export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginK
     const raw = await kv.get(key(id));
     return raw === undefined ? {} : preferencesSchema.parse(raw);
   }
-  async function checked(companyId: string, environmentId: string, expected?: Binding) {
-    const epoch = account.epoch();
-    const member = await account.verifiedCompany(companyId);
+  async function checkedFolder(companyId: string, environmentId: string, expected?: Binding, recheckView = false) {
     const environment = await sdk.environments.get({ environmentId });
     const [system, project] = await Promise.all([sdk.system.config(), sdk.projects.get({ projectId: environment.projectId })]);
     if (environment.id !== environmentId || project.id !== environment.projectId || environment.status !== 'ready' || environment.workspaceProvisionType !== 'unmanaged' ||
+        environment.managed || environment.isWorktree ||
         environment.hostId !== system.primaryHostId || !environment.path || project.kind !== 'standard' ||
         !project.sources.some(s => s.type === 'local_path' && s.projectId === project.id && s.hostId === environment.hostId && s.path === environment.path)) {
       throw new Error('Выбери постоянную локальную папку компании в обычном проекте BB.');
     }
-    if (options.validateRoot) await options.validateRoot(environment.path, environment.hostId, environment);
-    else await validatePersistentFolder(sdk, environment.hostId, environment, environment.path);
+    if (!recheckView) {
+      if (options.validateRoot) await options.validateRoot(environment.path, environment.hostId, environment);
+      else await validatePersistentFolder(sdk, environment.hostId, environment, environment.path);
+    }
     const binding = await readViewCompanyBinding(environment.path);
     if (binding.companyId !== companyId || binding.realRoot !== environment.path || (expected && (expected.root !== binding.realRoot ||
         expected.projectId !== project.id || expected.hostId !== environment.hostId)))
       throw new Error('Эта папка привязана к другой компании или была изменена. Проверь подключение пространства.');
+    return { environment, project, root: binding.realRoot };
+  }
+  async function checked(companyId: string, environmentId: string, expected?: Binding) {
+    const epoch = account.epoch();
+    const member = await account.verifiedCompany(companyId);
+    const folder = await checkedFolder(companyId, environmentId, expected);
     unchanged(epoch);
     if (member.epoch !== epoch) throw new Error('Подключение изменилось. Обнови кабинет.');
-    return { environment, project, root: binding.realRoot, member };
+    return { ...folder, member };
+  }
+  // A local fence for a View RPC that will independently reauthorize this
+  // exact account/member against Gateway. Never use it as proof of membership.
+  async function recheckViewWorkspace(workspaceId: string, member: Pick<VerifiedViewCompany, 'account_id' | 'company_id' | 'epoch'>) {
+    if (member.epoch !== account.epoch() || companyWorkspaceId(member.company_id) !== workspaceId) return null;
+    const binding = (await preferences(member.account_id))[member.company_id];
+    if (!binding?.visible || pendingPiBindings.has(piTrustKey(member.account_id, member.company_id, binding))) return null;
+    // The existing binding was admitted through full inventory validation.
+    // A View uses that exact registered project/root, not a new folder selection.
+    const { environment, project, root } = await checkedFolder(member.company_id, binding.environmentId, binding, true);
+    const current = (await preferences(member.account_id))[member.company_id];
+    if (member.epoch !== account.epoch() || JSON.stringify(current) !== JSON.stringify(binding) ||
+      pendingPiBindings.has(piTrustKey(member.account_id, member.company_id, binding))) return null;
+    return { id: workspaceId, companyId: member.company_id, root, environmentId: environment.id,
+      projectId: project.id, hostId: environment.hostId };
+  }
+  async function resolveTasksWorkspace(workspaceId: string, accountId: string, signal?: AbortSignal) {
+    const epoch = account.epoch();
+    const prefs = await preferences(accountId);
+    const selected = Object.keys(prefs).filter(company => prefs[company]?.visible && companyWorkspaceId(company) === workspaceId);
+    if (selected.length !== 1 || epoch !== account.epoch()) return null;
+    const companyId = selected[0], binding = prefs[companyId]!;
+    if (pendingPiBindings.has(piTrustKey(accountId, companyId, binding))) return null;
+    const [profile, workspace] = await Promise.all([
+      (async (): Promise<ViewProfile> => await account.recentTaskViewProfile?.(companyId, accountId, signal) ??
+        (account.verifiedCompanyProfile ? await account.verifiedCompanyProfile(companyId, signal) :
+          { member: await account.verifiedCompany(companyId, signal) }))(),
+      recheckViewWorkspace(workspaceId, { account_id: accountId, company_id: companyId, epoch }),
+    ]);
+    const { member } = profile;
+    signal?.throwIfAborted();
+    if (epoch !== account.epoch() || member.epoch !== epoch || member.account_id !== accountId || member.company_id !== companyId) return null;
+    if (!workspace) return null;
+    return { workspace, member, profile: { displayName: profile.displayName, profilePath: profile.profilePath } };
   }
   async function materialize(companyId: string, name: string, binding: Binding) {
     const verified = await checked(companyId, binding.environmentId, binding);
@@ -288,7 +332,7 @@ export function createCompanyWorkspaces(options: { sdk: PluginBbSdk; kv: PluginK
     return job;
   }
 
-  return { catalog, directory, targets, claimedLegacyIds, claimedScopes, reconcilePiTrust,
+  return { catalog, directory, targets, claimedLegacyIds, claimedScopes, reconcilePiTrust, recheckViewWorkspace, resolveTasksWorkspace,
     resetPiTrustReconciliation: () => { piReconciliation = undefined; },
     journeyFolder: async (accountId: string, companyId: string, currentEnvironmentId?: string) => {
       try {

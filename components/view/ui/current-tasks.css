@@ -156,7 +156,7 @@
   font-size: 13px;
 }
 .sv-view-current-tasks .view-task-share label { min-width: 0; width: 100%; max-width: 560px; }
-.sv-view-current-tasks .view-task-share input {
+.sv-view-current-tasks :is(.view-task-share input, .view-task-share textarea, .view-task-coverage textarea) {
   display: block;
   width: 100%;
   min-width: 0;
@@ -166,6 +166,7 @@
   border-radius: 8px;
   background: var(--task-white);
 }
+.sv-view-current-tasks textarea { box-sizing: border-box; min-height: 4em; font: inherit; color: inherit; resize: vertical; }
 .sv-view-current-tasks .view-task-reload {
   min-height: 32px;
   padding: 4px 0;

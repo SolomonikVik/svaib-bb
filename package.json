@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-svaib-workplace",
-  "version": "0.15.3",
+  "version": "0.15.6",
   "type": "module",
   "engines": {
     "bb": ">=0.48.1",

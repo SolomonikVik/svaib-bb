@@ -35,6 +35,7 @@ export interface AccountModuleOptions {
   apiBase?: string;
   fetcher?: Fetcher;
   companyFolder?: JourneyCompanyFolder;
+  onAccountChanged?: () => void;
   webLogin?: { origin: string; clientId: string; accountId: string };
 }
 export type AccountModuleApi = Pick<BbPluginApi,
@@ -58,7 +59,7 @@ export async function registerAccountModule(bb: AccountModuleApi, options: Accou
   const apiBase = options.apiBase ?? 'https://api.svaib.com';
   if (apiBase !== new URL(endpoints.resource).origin) throw new Error('resource_api_mismatch');
   const fetcher = options.fetcher ?? fetch;
-  const changed = () => bb.realtime.publish('account-changed', null);
+  const changed = () => { options.onAccountChanged?.(); bb.realtime.publish('account-changed', null); };
   const api = new SvaibApi(fetcher, apiBase);
   const webRoot = web ? new URL(
     `/api/v1/plugins/${encodeURIComponent(bb.pluginId)}/http${WEB_LOGIN_PATH}/`, web.origin,
@@ -160,6 +161,7 @@ export async function registerAccountModule(bb: AccountModuleApi, options: Accou
   return {
     account, epoch: () => oauth.epoch,
     verifiedCompany: account.verifiedCompany.bind(account),
+    verifiedCompanyProfile: account.verifiedCompanyProfile.bind(account),
     callMcpForContext: account.callMcpForContext.bind(account),
   };
 }

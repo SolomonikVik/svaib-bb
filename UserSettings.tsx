@@ -39,11 +39,6 @@ export function UserSettings({ accountId, verified, workspaces }: { accountId: s
       <div className="svaib-user-setting-group"><label className="svaib-account-toggle"><input type="checkbox" checked={preferences.showNextSteps} onChange={event => save({ showNextSteps: event.currentTarget.checked })} />Показывать следующие шаги освоения</label>
         <p className="svaib-account-note svaib-toggle-note">После завершения начальной подготовки. Пройденные этапы сохраняются.</p>
       </div>
-      <div className="svaib-user-setting-group"><h3>Техническая настройка</h3>
-        <label className="svaib-account-toggle"><input type="checkbox" checked={preferences.panels.runtime || preferences.panels.kimi || preferences.panels.piOpenRouter}
-          onChange={event => { const visible = event.currentTarget.checked; save({ panels: { runtime: visible, kimi: visible, piOpenRouter: visible } }); }} />Показывать «Настроить агента» в кабинете</label>
-        <p className="svaib-account-note">В настройках плагина «Настроить агента» доступно всегда.</p>
-      </div>
     </fieldset>
     {context?.error && <p role="alert" className="svaib-account-error">{context.error}</p>}
     {!context?.verified && !context?.saving && <button type="button" className="svaib-account-button" onClick={() => { void context?.refresh(); }}>Обновить личные настройки</button>}

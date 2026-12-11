@@ -7,3 +7,10 @@
 .sv-view-metrics { background: #fafbfc; }
 .sv-view-metrics .view-block-metrics { padding: 0; border: 0; box-shadow: none; background: transparent; }
 .sv-view-metrics .view-error button { margin-left: 12px; }
+.view-agent-prompt { margin: 12px 0; padding: 10px 12px; border: 1px solid #cad4df; border-radius: 8px; }
+.view-agent-prompt summary { cursor: pointer; font-weight: 600; }
+.view-agent-prompt textarea {
+  display: block; width: 100%; max-width: 640px; min-height: 7em; box-sizing: border-box;
+  margin: 8px 0; padding: 8px; border: 1px solid #cad4df; border-radius: 8px;
+  background: white; color: #213047; font: inherit; resize: vertical;
+}

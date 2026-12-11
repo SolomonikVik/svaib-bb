@@ -4,9 +4,10 @@ import { ViewSurface } from 'bb-plugin-svaib-view-pilot/renderer';
 import type { View } from 'bb-plugin-svaib-view-pilot/model';
 import type { viewRpcContract } from './view-module';
 import { spaceConstructorLaunch } from './space-constructor-launch';
+import { ViewProgress } from './ViewProgress';
 
 type Target = { companyId:string; projectId:string; environmentId:string; workspaceKey:string };
-type Result = { kind:'draft'; target:Target } | { kind:'saved'; view:View; target:Target }
+type Result = { kind:'draft'; target:Target } | { kind:'saved'; view:View; target:Target; reopened?:true }
   | { kind:'choices'; choices:{id:string; title:string; updatedAt:string; kind:'scaffold'|'overview'}[] };
 
 export function WorkspaceConstructorView({ workspaceId, accountId }: { workspaceId:string; accountId:string }) {
@@ -15,16 +16,29 @@ export function WorkspaceConstructorView({ workspaceId, accountId }: { workspace
   const [loading,setLoading] = useState(true), [showDraft,setShowDraft] = useState(false);
   const generation = useRef(0), launching = useRef(false);
   const selector = { workspaceId,accountId };
-  async function read(viewId?:string) {
-    const reply = await rpc.call('view.workspaceScaffold',{...selector,...(viewId ? {viewId} : {})});
+  async function read(viewId?:string, reopen = false) {
+    const reply = await rpc.call('view.workspaceScaffold',{...selector,...(viewId ? {viewId} : {}),...(reopen ? {reopen:true} : {})});
     if (!reply.ok) throw new Error(reply.error.message);
     return reply.value;
   }
-  async function load(viewId?:string) {
+  async function load(viewId?:string, reopen = false) {
     const seq = ++generation.current;
     setLoading(true); setResult(null); setShowDraft(false); setError('');
-    try { const next = await read(viewId); if (seq === generation.current) setResult(next); }
-    catch (cause) { if (seq === generation.current) setError(cause instanceof Error ? cause.message : 'Не удалось открыть конструктор.'); }
+    try {
+      const next = await read(viewId, reopen);
+      if (seq !== generation.current) return;
+      setResult(next);
+      setLoading(false);
+      if (next.kind === 'saved' && next.reopened) {
+        const fresh = await read(next.view.id);
+        if (seq === generation.current && (fresh.kind !== 'saved' || fresh.view.revision !== next.view.revision)) setResult(fresh);
+      }
+    } catch (cause) {
+      if (seq === generation.current) {
+        setResult(null); setShowDraft(false);
+        setError(cause instanceof Error ? cause.message : 'Не удалось открыть конструктор.');
+      }
+    }
     finally { if (seq === generation.current) setLoading(false); }
   }
   const reset = () => {
@@ -33,19 +47,19 @@ export function WorkspaceConstructorView({ workspaceId, accountId }: { workspace
   };
   useRealtime('account-changed',reset);
   useRealtime('workplaces-changed',reset);
-  useEffect(() => { void load(); return () => { ++generation.current; }; },[rpc,workspaceId,accountId]);
+  useEffect(() => { void load(undefined, true); return () => { ++generation.current; }; },[rpc,workspaceId,accountId]);
   const view = result?.kind === 'saved' ? result.view : null;
   const transport = useMemo(() => ({load:async () => view!,submit:async () => {throw new Error('Открой конструктор с агентом, чтобы продолжить.');}}),[view]);
   const draft = result?.kind === 'draft' || (result?.kind === 'saved' && showDraft) ? result : null;
   const prompt = draft?.kind === 'saved' ? `Открой сохранённый конструктор пространства ${draft.view.id} выбранной компании. Не меняй файлы без отдельного согласования.`
     : 'Помоги открыть конструктор пространства для этой рабочей папки. Сначала проверь, что уже есть. Не меняй файлы без отдельного согласования.';
   return <div className="view-bb-page"><section className="sv-view" aria-label="Конструктор пространства">
-    {loading && <p role="status">Проверяю сохранённый конструктор…</p>}
+    {loading && <ViewProgress quiet label="Открываю «Конструктор пространства»…" detail="Ищу сохранённый конструктор для этой рабочей папки." />}
     {error && <p role="alert">{error}</p>}
     {!loading && !result && <button className="view-secondary" onClick={() => void load()}>Повторить проверку</button>}
     {result?.kind === 'choices' && <><h2>Выбери сохранённый конструктор</h2><ul>{result.choices.map(item => <li key={item.id}><button className="view-secondary" onClick={() => void load(item.id)}>{item.title}</button>{' '}<small>{item.updatedAt.slice(0,10)}</small></li>)}</ul></>}
     {view && !draft && <><div className="view-toolbar"><p>Сохранённый конструктор. Чтобы внести изменения, продолжи с агентом.</p>
-      <button className="view-secondary" onClick={() => setShowDraft(true)}>Продолжить с агентом</button></div><ViewSurface embedded transport={transport} /></>}
+      <button className="view-secondary" onClick={() => setShowDraft(true)}>Продолжить с агентом</button></div><ViewSurface embedded transport={transport} initialRead={{ transport, view }} /></>}
     {draft && <><h2>{draft.kind === 'draft' ? 'Сохранённого конструктора пока нет' : 'Продолжить с агентом'}</h2>
       <p>Запрос можно уточнить. Пока ты не отправишь его, ничего не изменится.</p>
       {showDraft && <button className="view-secondary" onClick={() => setShowDraft(false)}>К конструктору</button>}

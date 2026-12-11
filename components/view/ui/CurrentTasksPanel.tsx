@@ -1,26 +1,76 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { TaskSelection } from '../src/model';
+import { ViewAgentPrompt } from './ViewAgentPrompt';
 import { projectTasks, taskBranchChoices, taskDateText, taskStatuses, type CurrentTasks, type LocalTaskLink, type LocalTaskLinks, type TaskDeadlineMode, type TaskGroup, type TaskSort, type TaskSource, type TaskStatus } from '../src/current-tasks';
 import './current-tasks.css';
 
 export type OpenTaskSource = (source: TaskSource) => boolean;
 const statusLabel: Record<TaskStatus, string> = { open: 'Открыта', 'in-progress': 'В работе', waiting: 'Ожидает', blocked: 'Заблокирована' };
 
-export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, shareUrl, shared = false }: { data: CurrentTasks; openSource?: OpenTaskSource; localTaskLinks?: LocalTaskLinks; onReload: () => void; shareUrl?: string; shared?: boolean }) {
-  const [owner, setOwner] = useState<string | null>(data.initialOwnerId ?? null);
-  const [grouped, setGrouped] = useState(data.grouped);
-  const [deduplicate, setDeduplicate] = useState(data.deduplicate);
-  const [branch, setBranch] = useState('');
-  const [status, setStatus] = useState<TaskStatus | ''>('');
-  const [deadline, setDeadline] = useState<TaskDeadlineMode>('any');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+type SelectionCommand = { action: 'mark' | 'unmark'; taskIds: string[] } | { action: 'clear' };
+export function CurrentTasksPanel({ data, openSource, localTaskLinks, shareUrl, shared = false,
+  selection, serverSelection, onSelect, initialPlace, onPlace, onSend, onLaunch, agentPrompt, savingSelection, sendingBlocked }: { data: CurrentTasks; openSource?: OpenTaskSource; localTaskLinks?: LocalTaskLinks;
+  shareUrl?: string; shared?: boolean; selection?: TaskSelection; serverSelection?: boolean; onSelect?: (command: SelectionCommand) => void;
+  initialPlace?: import('../src/current-tasks').TaskViewPlace; onPlace?: (place: import('../src/current-tasks').TaskViewPlace) => void;
+  onSend?: (instruction: string) => Promise<boolean>; onLaunch?: () => void; agentPrompt?: string; savingSelection?: boolean; sendingBlocked?: boolean }) {
+  const [owner, setOwner] = useState<string | null>(initialPlace ? initialPlace.owner : data.initialOwnerId ?? null);
+  const [grouped, setGrouped] = useState(initialPlace?.grouped ?? data.grouped);
+  const deduplicate = false;
+  const [branch, setBranch] = useState(initialPlace?.branch ?? '');
+  const [status, setStatus] = useState<TaskStatus | ''>(initialPlace?.status ?? '');
+  const [deadline, setDeadline] = useState<TaskDeadlineMode>(initialPlace?.deadline ?? 'any');
+  const [from, setFrom] = useState(initialPlace?.from ?? '');
+  const [to, setTo] = useState(initialPlace?.to ?? '');
+  const [open, setOpen] = useState(initialPlace?.open ?? []);
+  const [coverage, setCoverage] = useState(initialPlace?.coverage ?? false);
   const [notice, setNotice] = useState('');
   const [sharing, setSharing] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
-  const [marked, setMarked] = useState<Set<string>>(() => new Set());
-  const [sort, setSort] = useState<TaskSort>('source');
+  const [instruction, setInstruction] = useState('');
+  const [localMarked, setMarked] = useState<Set<string>>(() => new Set());
+  const marked = useMemo(() => selection || shared || serverSelection ? new Set(selection?.selectedIds) : localMarked,
+    [selection, localMarked, shared, serverSelection]);
+  const [sort, setSort] = useState<TaskSort>(initialPlace?.sort ?? 'source');
   const selectId = useId();
-  useEffect(() => setOwner(data.initialOwnerId ?? null), [data.initialOwnerId]);
+  const root = useRef<HTMLDivElement>(null);
+  const scroll = useRef(initialPlace?.scroll ?? { top: 0 });
+  const options = { owner, grouped, deduplicate, branch, status, deadline, from, to, sort, open, coverage };
+  const latest = useRef({ options, onPlace, snapshotRevision: selection?.snapshotRevision });
+  latest.current = { options, onPlace, snapshotRevision: selection?.snapshotRevision };
+  const written = useRef(JSON.stringify({ ...options, scroll: scroll.current }));
+  function persist() {
+    const place = { ...latest.current.options, scroll: scroll.current };
+    const stamp = JSON.stringify(place);
+    if (written.current !== stamp) { written.current = stamp; latest.current.onPlace?.(place); }
+  }
+  useEffect(() => { persist(); }, [owner, grouped, deduplicate, branch, status, deadline, from, to, sort, open, coverage]);
+  useLayoutEffect(() => {
+    const list = root.current;
+    const area = list?.closest<HTMLElement>('.view-bb-page');
+    if (!list || !area || !onPlace) return;
+    const rows = () => Array.from(list.querySelectorAll<HTMLElement>('[data-task-id]'));
+    const previous = scroll.current;
+    if (previous.top || previous.id) {
+      const match = previous.snapshotRevision === latest.current.snapshotRevision
+        ? rows().find(row => row.dataset.taskId === previous.id && row.getClientRects().length) : undefined;
+      area.scrollTop = match && previous.offset !== undefined
+        ? area.scrollTop + match.getBoundingClientRect().top - area.getBoundingClientRect().top - previous.offset
+        : previous.top;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function captureScroll() {
+      timer = undefined;
+      const edge = area!.getBoundingClientRect().top;
+      const visible = rows().find(row => row.getBoundingClientRect().bottom > edge && row.getClientRects().length);
+      const snapshotRevision = latest.current.snapshotRevision;
+      scroll.current = { top: Math.max(0, area!.scrollTop), ...(snapshotRevision === undefined ? {} : { snapshotRevision }),
+        ...(visible?.dataset.taskId ? { id: visible.dataset.taskId, offset: visible.getBoundingClientRect().top - edge } : {}) };
+      persist();
+    }
+    const track = () => { timer ??= setTimeout(captureScroll, 100); };
+    area.addEventListener('scroll', track, { passive: true });
+    return () => { area.removeEventListener('scroll', track); if (timer) { clearTimeout(timer); captureScroll(); } };
+  }, [!!onPlace]);
   const names = useMemo(() => new Map(data.owners.map(person => [person.id, person.name])), [data.owners]);
   const activeOwner = owner && names.has(owner) ? owner : null;
   const hasUnknownOwners = data.items.some(item => item.ownerUnknown);
@@ -66,11 +116,16 @@ export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, 
       if (related.source.href !== local.source.href) secondary.set(related.source.href, related.source);
       for (const link of related.documents) if (!secondary.has(link.href)) secondary.set(link.href, link);
     }
-    return <li key={task.id}>
+    return <li key={task.id} data-task-id={task.id}>
       <label className="view-task-mark">
-        <input type="checkbox" checked={checked} ref={element => { if (element) element.indeterminate = mixed; }}
+        <input type="checkbox" checked={checked} disabled={!!(serverSelection || shared || selection) && !onSelect}
+          ref={element => { if (element) element.indeterminate = mixed; }}
           onChange={event => {
             const value = event.target.checked;
+            if (serverSelection || shared || selection) {
+              onSelect?.({ action: value ? 'mark' : 'unmark', taskIds: entry.taskIds });
+              return;
+            }
             setMarked(previous => {
               const next = new Set(previous);
               for (const id of entry.taskIds) if (value) next.add(id); else next.delete(id);
@@ -94,7 +149,10 @@ export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, 
     </li>;
   }
   function groupNode(group: TaskGroup) {
-    return <details key={group.id} className="view-task-group"><summary><span>{group.label}</span>{' '}<span className="view-task-count">{group.count}</span></summary>
+    return <details key={group.id} className="view-task-group" open={open.includes(group.id)}
+      onToggle={event => { const expanded = event.currentTarget.open; setOpen(previous => previous.includes(group.id) === expanded
+        ? previous : expanded ? [...previous, group.id] : previous.filter(id => id !== group.id)); }}>
+      <summary><span>{group.label}</span>{' '}<span className="view-task-count">{group.count}</span></summary>
       <div className="view-task-branch">
         {group.items.length > 0 && <ul className="view-current-list">{group.items.map(row)}</ul>}
         {group.children.map(groupNode)}
@@ -102,7 +160,28 @@ export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, 
     </details>;
   }
   const date = new Date(data.capturedAt);
-  return <div className="view-current-tasks">
+  return <div ref={root} className="view-current-tasks">
+    {selection?.dropped.length ? <details>
+      <summary>После обновления снято отметок: {selection.dropped.length}</summary>
+      <ul>{selection.dropped.map(item => <li key={item.id}>{item.title} — {
+        item.reason === 'ambiguous' ? 'несколько совпадений' : item.reason === 'source_changed' ? 'запись изменилась' : 'открытая запись не найдена'
+      }</li>)}</ul>
+    </details> : null}
+    {selection && <div className="view-task-mark-actions"><span role="status">Отмечено: {marked.size}{savingSelection && ' · Сохраняю отметки…'}</span>
+      {onSelect && marked.size > 0 && <button type="button" className="view-task-reload" onClick={() => onSelect({ action: 'clear' })}>Снять все отметки</button>}
+      {onLaunch && marked.size > 0 && <button type="button" className="view-task-reload" disabled={sendingBlocked} onClick={onLaunch}>Новый разговор с отмеченными задачами</button>}
+    </div>}
+    {onSend && marked.size > 0 && <form className="view-task-share" onSubmit={event => {
+      event.preventDefault();
+      const sent = instruction.trim();
+      if (sendingBlocked) return;
+      void onSend(sent).then(ok => { if (ok) setInstruction(latest => latest.trim() === sent ? '' : latest); });
+    }}>
+      <label>Что сделать с отмеченными задачами? <textarea value={instruction} maxLength={12000} onChange={event => setInstruction(event.target.value)} /></label>
+      <button type="submit" className="view-task-reload" disabled={sendingBlocked}>Отправить сообщение с отметками</button>
+      {!instruction.trim() && <small>Если поле пустое, будет отправлен черновик из поля ввода этого разговора.</small>}
+    </form>}
+    {agentPrompt && <ViewAgentPrompt prompt={agentPrompt} />}
     <div className="view-task-controls" role="group" aria-label="Фильтры задач">
       <label htmlFor={selectId}>Ответственный <select id={selectId} value={activeOwner ?? ''} onChange={event => setOwner(event.target.value || null)}>
         <option value="">Все</option>
@@ -140,10 +219,8 @@ export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, 
     <div className="view-task-display">
       <div className="view-task-options">
         <label><input type="checkbox" checked={grouped} onChange={event => setGrouped(event.target.checked)} /> По объектам и проектам</label>
-        <label><input type="checkbox" checked={deduplicate} onChange={event => setDeduplicate(event.target.checked)} /> Схлопывать дубли</label>
       </div>
       <div className="view-task-actions">
-        <button type="button" className="view-task-reload" title="Перечитать сохранённый снимок. Исходники обновляет агент." onClick={onReload}>Перечитать снимок</button>
         {shareUrl && <button type="button" className="view-task-reload" aria-expanded={sharing} onClick={() => { setSharing(!sharing); setCopyStatus(''); }}>Поделиться</button>}
       </div>
     </div>
@@ -155,14 +232,14 @@ export function CurrentTasksPanel({ data, openSource, localTaskLinks, onReload, 
       {copyStatus && <p role="status">{copyStatus}</p>}
     </section>}
     <p className="view-task-results" role="status"><strong>Задач: {items.length}</strong>{duplicates > 0 && <span> · Схлопнуто дублей: {duplicates}</span>}</p>
-    {hasMarks && <div className="view-task-mark-actions"><small>Отметки только в этом просмотре.</small>
+    {hasMarks && !selection && !serverSelection && !shared && <div className="view-task-mark-actions"><small>Отметки только в этом просмотре.</small>
       <button type="button" className="view-task-reload" onClick={() => setMarked(new Set())}>Снять отметки</button>
     </div>}
     {notice && <p className="view-task-feedback" role="alert">{notice}</p>}
     {invalidRange ? <p className="view-task-feedback" role="alert">Дата начала периода позже даты окончания.</p>
       : items.length === 0 ? <p className="view-task-feedback">{data.coverage.complete && (!activeOwner || !hasUnknownOwners) ? 'По этому фильтру задач нет.' : 'В снимке не найдено задач, подходящих под фильтр.'}</p>
       : grouped ? <div className="view-task-tree">{groups.map(groupNode)}</div> : <ul className="view-current-list">{items.map(({ task }) => row(task))}</ul>}
-    <details className="view-task-coverage">
+    <details className="view-task-coverage" open={coverage} onToggle={event => setCoverage(event.currentTarget.open)}>
       <summary>О снимке{(!data.coverage.complete || hasUnknownOwners) && ' · Список может быть неполным'}</summary>
       <p>Снимок <time dateTime={data.capturedAt}>{date.toLocaleString('ru-RU')}</time> · {shared ? 'Файлов в снимке' : 'Файлов проверено'}: {data.coverage.files}</p>
       {shared && <p>Снимок зафиксирован на указанную дату. За свежим списком обратитесь к отправителю.</p>}

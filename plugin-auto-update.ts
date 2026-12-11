@@ -15,6 +15,20 @@ function supportsExpectedVersion(version: string) {
   return match !== null && (Number(match[1]) > 0 || Number(match[2]) >= 50);
 }
 
+function supportsSource(requested: string) {
+  return requested === packageSource || requested.startsWith(packageSource + '@');
+}
+
+export async function supportsPluginAutoUpdate(bb: BbPluginApi) {
+  try {
+    const { currentVersion } = await bb.sdk.system.version();
+    if (!supportsExpectedVersion(currentVersion)) return false;
+    return supportsSource((await bb.sdk.plugins.getSource({ pluginId: bb.pluginId })).requested);
+  } catch {
+    return false;
+  }
+}
+
 export function registerPluginAutoUpdate(
   bb: BbPluginApi, settings: () => Promise<{ autoUpdateWorkplace: boolean }>,
 ) {
@@ -24,7 +38,7 @@ export function registerPluginAutoUpdate(
     try {
       const pluginId = bb.pluginId;
       const source = await plugins.getSource({ pluginId });
-      if (source.requested !== packageSource && !source.requested.startsWith(packageSource + '@')) return;
+      if (!supportsSource(source.requested)) return;
       if ((await system.appUpdate()).runningThreadCount !== 0) return;
       // Before BB 0.50.0 the SDK silently sends an empty update request body.
       if (!supportsExpectedVersion((await system.version()).currentVersion)) return;

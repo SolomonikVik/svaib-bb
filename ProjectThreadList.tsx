@@ -9,6 +9,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import type { PluginSidebarThread, PluginThreadListProps } from '@get-bb/plugin-sdk/app';
 import { DEFAULT_PROJECT_THREAD_LIMIT } from './project-thread-limit';
+import { useWorkplaceSettings } from './WorkplaceSettingsForm';
 import './project-thread-list.css';
 
 // BB 0.48's build shim does not export this helper. Remove the optional lookup when dropping 0.48.
@@ -99,7 +100,8 @@ function lastActivity(thread: PluginSidebarThread) {
 export function ProjectThreadList({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const { status, threads, projects } = useSidebarThreads();
   const { values } = useSettings();
-  const value = values?.projectThreadLimit;
+  const preferences = useWorkplaceSettings(values?.projectThreadLimit === undefined).view;
+  const value = preferences?.kind === 'custom' ? preferences.projectThreadLimit : values?.projectThreadLimit;
   const limit = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_PROJECT_THREAD_LIMIT;
   const { byProject, pinned } = useMemo(() => {
     const byProject = new Map<string, PluginSidebarThread[]>();

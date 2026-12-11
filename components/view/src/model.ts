@@ -1,6 +1,7 @@
 import { z } from 'zod/v4';
 import { metricsDashboardSchema } from './metrics-model';
 import { currentTasksSchema, tasksIntegrity } from './current-tasks';
+export { currentTaskSourceSchema, taskViewPlaceSchema, type TaskViewPlace } from './current-tasks';
 import { scaffoldConfigSchema, scaffoldConfirmationSchema, scaffoldCatalog, type ScaffoldConfirmation } from './scaffold';
 
 export const idSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
@@ -50,6 +51,20 @@ export const updateSchema = z.object({ id: idSchema, requestId: requestIdSchema,
   refreshOverview: z.literal(true).optional() }).strict();
 export const submitSchema = z.object({ id: idSchema, requestId: requestIdSchema,
   expectedRevision: z.number().int().positive(), selectedIds: z.array(idSchema).max(200) }).strict();
+const taskSelectionBase = z.object({ id: idSchema, requestId: requestIdSchema,
+  expectedSnapshotRevision: z.number().int().positive(), expectedSelectionRevision: z.number().int().positive() }).strict();
+export const taskSelectSchema = z.discriminatedUnion('action', [
+  taskSelectionBase.extend({ action: z.enum(['mark', 'unmark']), taskIds: z.array(idSchema).min(1).max(2000) }),
+  taskSelectionBase.extend({ action: z.literal('clear') }),
+]);
+export type TaskSelect = z.infer<typeof taskSelectSchema>;
+export const taskSelectionSchema = z.object({
+  snapshotRevision: z.number().int().positive(), selectionRevision: z.number().int().positive(),
+  selectedIds: z.array(idSchema).max(2000),
+  dropped: z.array(z.object({ id: idSchema, title: z.string().max(1600),
+    reason: z.enum(['ambiguous', 'missing_or_closed', 'source_changed']) }).strict()).max(2000),
+}).strict();
+export type TaskSelection = z.infer<typeof taskSelectionSchema>;
 export const confirmScaffoldSchema = z.object({ id: idSchema, requestId: requestIdSchema, expectedRevision: z.number().int().positive(), blockId: idSchema }).strict();
 export type ViewEvent = { seq: number; type: 'created' | 'updated' | 'submitted' | 'scaffold-confirmed' | 'cleared';
   revision: number; at: string; selectedIds?: string[]; confirmation?: ScaffoldConfirmation };
@@ -65,10 +80,11 @@ export const metricsRefreshSchema = z.object({ id: idSchema, requestId: requestI
   leaseId: z.string().max(200).optional(), expectedRevision: z.number().int().positive().optional(), document: documentSchema.optional(), error: z.string().min(1).max(500).optional() }).strict();
 export type View = { id: string; revision: number; document: ViewDocument; canEdit?: boolean;
   taskShared?: true;
+  taskSelection?: TaskSelection;
   updatedAt: string; submission: { selectedIds: string[]; revision: number; at: string } | null; scaffoldConfirmation?: ScaffoldConfirmation | null;
   publication?: z.infer<typeof publicationSchema> | null; publicationReady?: boolean; refresh?: z.infer<typeof refreshSchema> | null };
 export const viewSchema = z.object({ id: idSchema, revision: z.number().int().positive(), document: documentSchema, canEdit: z.boolean().default(false),
-  taskShared: z.literal(true).optional(),
+  taskShared: z.literal(true).optional(), taskSelection: taskSelectionSchema.optional(),
   updatedAt: z.iso.datetime(), submission: z.object({ selectedIds: z.array(idSchema), revision: z.number().int().positive(), at: z.iso.datetime() }).nullable(), scaffoldConfirmation: scaffoldConfirmationSchema.nullable().optional(),
   publication: publicationSchema.nullable().optional(), publicationReady: z.boolean().optional(), refresh: refreshSchema.nullable().optional() }).strict();
 export const eventReceiptSchema = z.object({ seq: z.number().int().positive(), type: z.enum(['created', 'updated', 'submitted', 'scaffold-confirmed', 'cleared']),

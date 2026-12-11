@@ -1,4 +1,4 @@
-import type { Mutation, View, ViewDocument } from './model';
+import type { Mutation, TaskSelect, View, ViewDocument } from './model';
 import { planScaffold } from './scaffold';
 
 export type MutationInput = { id: string; document?: ViewDocument; expectedRevision?: number; selectedIds?: string[]; blockId?: string };
@@ -9,7 +9,7 @@ export function materializeMutation(base: View | null | undefined, input: Mutati
   if (base && base.id === receipt.id && base.revision >= receipt.revision) return base;
   if (input.expectedRevision !== undefined && (!base || base.id !== input.id || base.revision !== input.expectedRevision)) return null;
   const document = input.document ?? (base?.id === input.id ? base.document : undefined);
-  if (!document) return null;
+  if (!document || input.document?.blocks.some(block => block.type === 'current-tasks')) return null;
   const view: View = { ...base, id: receipt.id, revision: receipt.revision, updatedAt: receipt.updatedAt,
     canEdit: receipt.canEdit, document, submission: null, scaffoldConfirmation: null };
   if (receipt.event.type === 'submitted') {
@@ -24,6 +24,24 @@ export function materializeMutation(base: View | null | undefined, input: Mutati
       plan: block.config.schemaVersion === 2 && block.config.overview ? null : planScaffold(block.config) };
   }
   return view;
+}
+
+export function materializeTaskSelection(base: View | undefined | null, input: TaskSelect, receipt: Mutation): View | null {
+  const choice = base?.taskSelection;
+  const block = base?.document.blocks[0];
+  if (receipt.id !== input.id || receipt.event.type !== 'updated' || receipt.revision !== receipt.appliedRevision ||
+    !base || !choice || block?.type !== 'current-tasks' || base.id !== input.id ||
+    choice.snapshotRevision !== input.expectedSnapshotRevision || choice.selectionRevision !== input.expectedSelectionRevision ||
+    receipt.revision !== base.revision + 1) return null;
+  const marked = new Set(choice.selectedIds);
+  if (input.action === 'clear') marked.clear();
+  else for (const id of input.taskIds) {
+    if (input.action === 'mark') marked.add(id);
+    else marked.delete(id);
+  }
+  return { ...base, revision: receipt.revision, updatedAt: receipt.updatedAt, canEdit: receipt.canEdit,
+    taskSelection: { ...choice, selectionRevision: receipt.revision,
+      selectedIds: block.data.items.filter(task => marked.has(task.id)).map(task => task.id) } };
 }
 
 /** Scope one instance to one authorized account/company/object. Every load still checks access. */

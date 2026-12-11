@@ -1,8 +1,11 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { createOpenRouterImageCatalog, DEFAULT_IMAGE_MODEL, imageModelId, imageQuality, openRouterImageParameters, openRouterImageRpc } from './openrouter-image-catalog';
+import { decodeImageResult, rasterFormat, readBoundedImageJson } from './openrouter-image-result';
 
 const serviceId = 'openrouter-whisper';
 const previousVoiceKey = 'openrouter-media.previous-voice';
+const defaultImageKey = 'openrouter-media.default-image-model';
 export const OPENROUTER_IMAGE_TOOL = 'svaib_generate_raster_image';
 export const openRouterMediaSettings = {
   openRouterTranscription: { type: 'boolean', label: 'Транскрибация через OpenRouter', default: false },
@@ -21,17 +24,13 @@ export function openRouterImageTools(settings: MediaSettings) {
 type VoiceSelection = Awaited<ReturnType<BbPluginApi['sdk']['system']['aiServices']>>['selections']['voice'];
 
 const speechModel = 'openai/whisper-large-v3';
-const imageModel = 'openai/gpt-image-2.6-flare';
+const IMAGE_TIMEOUT_MS = 180_000;
 const audioFormats = new Map([
   ['audio/wav', 'wav'], ['audio/x-wav', 'wav'], ['audio/mpeg', 'mp3'], ['audio/mp3', 'mp3'],
   ['audio/flac', 'flac'], ['audio/mp4', 'm4a'], ['audio/x-m4a', 'm4a'], ['audio/aac', 'aac'],
   ['audio/ogg', 'ogg'], ['application/ogg', 'ogg'], ['audio/webm', 'webm'], ['video/webm', 'webm'],
 ]);
 const transcript = z.object({ text: z.string() });
-const image = z.object({ data: z.array(z.object({ b64_json: z.string().min(1).max(16_000_000) })).length(1) });
-const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const pngHeader = Buffer.from([0, 0, 0, 13, 73, 72, 68, 82]); // IHDR length and type
-const pngEnd = Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]); // IEND chunk
 const missingKey = 'Добавь ключ API OpenRouter в настройках плагина svaib';
 const voiceOff = 'Транскрибация через OpenRouter выключена в настройках плагина svaib';
 const imageOff = 'Генерация изображений через OpenRouter выключена в настройках плагина svaib';
@@ -46,10 +45,37 @@ async function request(path: 'audio/transcriptions' | 'images', key: string, bod
     await response.body?.cancel();
     throw new Error(`OpenRouter вернул HTTP ${response.status}`);
   }
-  return response.json();
+  return path === 'images' ? readBoundedImageJson(response) : response.json();
 }
 
 export function registerOpenRouterMedia(bb: BbPluginApi, read: () => Promise<MediaSettings>) {
+  const catalog = createOpenRouterImageCatalog();
+  async function requireImageKey() {
+    const settings = await read();
+    if (!settings.openRouterImages) throw new Error(imageOff);
+    const key = settings.openRouterApiKey?.trim();
+    if (!key) throw new Error(missingKey);
+    return key;
+  }
+  async function defaultImageModel() {
+    const saved = imageModelId.safeParse(await bb.storage.kv.get(defaultImageKey));
+    return saved.success ? saved.data : DEFAULT_IMAGE_MODEL;
+  }
+  bb.rpc.register(openRouterImageRpc, {
+    async openRouterMediaHasKey() {
+      return Boolean((await read()).openRouterApiKey?.trim());
+    },
+    async openRouterImageCatalog() {
+      const [model, { models, status }] = await Promise.all([defaultImageModel(), catalog.load()]);
+      return { model, status, models: models.map(({ id, name }) => ({ id, name })) };
+    },
+    async openRouterImageSetDefault({ id }) {
+      await catalog.requireModel(id);
+      await bb.storage.kv.set(defaultImageKey, id);
+      return { id };
+    },
+  });
+
   const ownVoice = (voice: VoiceSelection): boolean =>
     voice.mode === 'service' && voice.pluginId === bb.pluginId && voice.serviceId === serviceId;
   let sync: Promise<void> = Promise.resolve();
@@ -122,29 +148,41 @@ export function registerOpenRouterMedia(bb: BbPluginApi, read: () => Promise<Med
 
   bb.agents.registerTool({
     name: OPENROUTER_IMAGE_TOOL,
-    description: 'Сгенерировать растровое PNG-изображение через OpenRouter и сохранить его в BB.',
-    instructions: `Если пользователь просит сгенерировать фото или растровое изображение, вызови ${OPENROUTER_IMAGE_TOOL} и вставь возвращённый Markdown в ответ.`,
+    description: 'Сгенерировать растровое изображение через OpenRouter и сохранить его в BB.',
+    instructions: `Если пользователь просит сгенерировать фото или растровое изображение, вызови ${OPENROUTER_IMAGE_TOOL} и вставь возвращённый Markdown в ответ. Без model используется выбор пользователя в BB. Для явного запроса на быстрый черновик можно передать openai/gpt-image-2.6-flare, для детального финала — openai/gpt-image-2.6-sunburst, если пользователь не указал другую модель. Для моделей GPT Image можно выбрать quality: low для черновика, high для детального финала. Если модель не поддерживает quality, убери этот параметр или выбери одно из значений, предложенных инструментом, оставив ту же модель.`,
     presentation: { label: { pending: 'Генерирую изображение', completed: 'Изображение готово' } },
-    parameters: z.object({ prompt: z.string().trim().min(1).max(4000) }),
-    async execute({ prompt }, { projectId, signal }) {
-      const settings = await read();
-      if (!settings.openRouterImages) throw new Error(imageOff);
-      const key = settings.openRouterApiKey?.trim();
-      if (!key) throw new Error(missingKey);
-      const result = image.safeParse(await request('images', key, {
-        model: imageModel, prompt, n: 1, output_format: 'png', quality: 'medium',
-      }, AbortSignal.any([signal, AbortSignal.timeout(90_000)])));
-      if (!result.success) throw new Error('OpenRouter не вернул PNG');
-      const png = Buffer.from(result.data.data[0]!.b64_json, 'base64');
-      if (png.length <= 33 + pngEnd.length || !png.subarray(0, 8).equals(pngSignature) ||
-          !png.subarray(8, 16).equals(pngHeader) || !png.readUInt32BE(16) || !png.readUInt32BE(20) ||
-          !png.subarray(-pngEnd.length).equals(pngEnd)) throw new Error('OpenRouter вернул повреждённый PNG или файл другого формата');
+    parameters: z.object({
+      prompt: z.string().trim().min(1).max(4000),
+      model: imageModelId.optional().describe('ID модели растровой генерации в OpenRouter. Если не указан, используется модель из настроек BB.'),
+      quality: imageQuality.optional().describe('Качество на один вызов. Передавай, только если модель поддерживает это значение. Если не указано, OpenRouter использует своё умолчание.'),
+    }),
+    async execute({ prompt, model, quality }, { projectId, signal }) {
+      await requireImageKey();
+      signal.throwIfAborted();
+      const selected = await catalog.requireModel(model ?? await defaultImageModel());
+      const key = await requireImageKey();
+      signal.throwIfAborted();
+      const body = { model: selected.id, prompt, ...openRouterImageParameters(selected, quality) };
+      const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS);
+      const requestSignal = AbortSignal.any([signal, timeout]);
+      let raw: unknown;
+      try {
+        raw = await request('images', key, body, requestSignal);
+      } catch (error) {
+        if (requestSignal.aborted && requestSignal.reason === timeout.reason && timeout.aborted) {
+          throw new Error('OpenRouter не завершил генерацию за 3 минуты. Запрос не повторён.');
+        }
+        throw error;
+      }
+      signal.throwIfAborted();
+      const bytes = decodeImageResult(raw);
+      const { ext, mimeType, label } = rasterFormat(bytes);
       signal.throwIfAborted();
       const attachment = await bb.sdk.projects.attachments.upload({
-        projectId, clientFile: new Uint8Array(png), filename: 'openrouter-image.png', mimeType: 'image/png',
+        projectId, clientFile: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), filename: `openrouter-image.${ext}`, mimeType,
       });
       const url = `/api/v1/projects/${encodeURIComponent(projectId)}/attachments/content?${new URLSearchParams({ path: attachment.path })}`;
-      return `![Сгенерированное изображение](${url})\n\n[Скачать PNG](${url})`;
+      return `![Сгенерированное изображение](${url})\n\n[Скачать ${label}](${url})`;
     },
   });
 
